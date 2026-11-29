@@ -3,6 +3,8 @@
 import json
 from datetime import date
 
+from options_screener.ivtrend import render_iv_trend_markdown
+
 DISCLAIMER = (
     "Disclaimer: this report is for education and research only — not financial "
     "advice. Options involve substantial risk of loss, including the loss of the "
@@ -59,7 +61,7 @@ def _dividend_cell(s: dict) -> str:
 def build_report_payload(results: dict, cfg: dict, as_of: str | None = None) -> dict:
     """Assemble the JSON-serializable report payload."""
     spread_cfg = cfg.get("spread", {})
-    return {
+    payload = {
         "as_of": as_of or date.today().isoformat(),
         "strategy": ("cash-secured puts + bull put spreads "
                      "(~30 delta short leg, 30-45 DTE)"),
@@ -82,6 +84,9 @@ def build_report_payload(results: dict, cfg: dict, as_of: str | None = None) -> 
         "skipped": results["skipped"],
         "errors": results["errors"],
     }
+    if results.get("iv_trend") is not None:
+        payload["iv_trend"] = results["iv_trend"]
+    return payload
 
 
 def _position_label(p: dict) -> str:
@@ -293,6 +298,10 @@ def render_markdown(payload: dict) -> str:
     if paper is not None:
         lines.extend(render_paper_section(paper))
 
+    trend = payload.get("iv_trend")
+    if trend is not None:
+        lines.extend(render_iv_trend_markdown(trend))
+
     if payload["skipped"]:
         lines.append("## No signal (why)")
         lines.append("")
@@ -321,6 +330,13 @@ def render_markdown(payload: dict) -> str:
         "realized-vol range — labeled `(proxy)`. No paid historical-IV feed "
         "is needed; the history is built from this tool's own daily "
         "snapshots (stored in `iv_history/`, git-ignored).",
+        "- **IV rank trend** (`--iv-trend`): the last 14 snapshots per "
+        "ticker, with direction, change, a text sparkline, and today's IV "
+        "ranked inside that window. The window is the last N snapshots, "
+        "not N calendar days — a snapshot exists only on days the screener "
+        "ran and found a candidate. Descriptive only: it never changes the "
+        "gates, never fires an alert, and a rising trend is not a signal "
+        "to sell premium.",
         "- Bull put spreads: the short leg is the CSP candidate from the table "
         "above; the long leg is the cheaper same-expiry put, 2–6% of the short "
         "strike lower, that maximizes return on risk while passing liquidity "

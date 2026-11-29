@@ -546,6 +546,31 @@ position, not worth exiting on. Exits stay mechanical. Config-gated
 by `paper.dividend_exposure_alerts` (default on), alongside v14's
 `paper.exposure_alerts` for earnings.
 
+## IV rank trend (v23)
+
+The v14 true IV rank is a point-in-time number — where today's IV sits
+inside the ticker's observed range. A premium seller also wants the
+direction: an IV rank of 0.80 that fell from 0.95 last week is a
+different situation from one that climbed from 0.50. `python
+screener.py --iv-trend` appends an "IV rank trend" section to the daily
+report: for each watchlist ticker, the last 14 snapshots (config
+`iv_rank.trend_days`) with direction (rising / falling / flat, with a
+2% relative deadband so chain noise is not called a trend), the change
+in IV points and percent, a text sparkline, and today's IV ranked
+inside that window.
+
+The trend is descriptive only, and the report says so: it never changes
+the gates, never fires an alert, and a rising trend is not a signal to
+sell premium — IV can keep rising after a sale, and a falling IV can
+still be high in absolute terms. The window is the last N snapshots,
+not N calendar days — a snapshot exists only on days the screener ran
+and found a candidate, so gaps in dates are normal. A rank prints once
+a ticker has `min_observations` snapshots; until then the row says
+"warming up" with its count, and still shows the direction, which needs
+only two snapshots. A window with no IV range at all prints "no range
+(flat)" instead of a fake rank. Tickers with no snapshots appear too —
+a missing history is visible, not silently dropped.
+
 ## Roadmap
 
 - v2: ✅ bull-put-spread signals (shipped 2026-10-10); ✅ model-based
@@ -700,6 +725,16 @@ by `paper.dividend_exposure_alerts` (default on), alongside v14's
   position+ex-date on the same email/webhook channels, deduped so a
   re-run never re-fires. Informational only, exits stay mechanical; a
   `--paper-track`-only run records the exposure but sends nothing.)
+- v23: ✅ IV rank trend (shipped 2026-11-29: `python screener.py
+  --iv-trend` appends an "IV rank trend" section to the daily report —
+  the last 14 snapshots per ticker with direction, change, a text
+  sparkline, and today's IV ranked inside that window. Descriptive
+  only: it never changes the gates or fires an alert. Live smoke
+  (seeded 14-day histories): SPY rising 0.14 → 0.21, rank 1.00; AAPL
+  falling 0.30 → 0.22, rank 0.00; a flat 14-snapshot window prints
+  "no range (flat)", not a fake rank. A real yfinance run the same day
+  showed SPY's own history at 2 snapshots — rising, warming up
+  (2/10) — and honest warming-up rows for the rest.)
 - v6: ✅ IV-regime split (shipped 2026-10-24: `python backtest.py --regimes`
   splits each ticker's backtest trades into low/high entry-IV regimes at that
   ticker's median entry IV and reports win rate, P&L, and drawdown per regime

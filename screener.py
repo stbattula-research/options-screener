@@ -31,6 +31,7 @@ from options_screener.dividends import apply_dividend_gate
 from options_screener.earnings import apply_earnings_gate
 from options_screener.ivhistory import (iv_rank, load_observations,
                                         record_observation)
+from options_screener.ivtrend import build_iv_trend_payload
 from options_screener.report import build_report_payload, write_reports
 from options_screener.signals import exit_plan, find_candidates
 from options_screener.spreads import find_spreads, spread_exit_plan
@@ -273,6 +274,12 @@ def main() -> int:
                          "newly fired alerts and mark/exit-check all open "
                          "positions (config paper: section; off by default; "
                          "research only, never places orders)")
+    ap.add_argument("--iv-trend", action="store_true",
+                    help="append the IV rank trend section to the report: "
+                         "the last N snapshots per ticker (config "
+                         "iv_rank.trend_days), direction, sparkline, and "
+                         "today's rank inside that window (descriptive "
+                         "only; never changes the gates)")
     args = ap.parse_args()
 
     with open(args.config) as f:
@@ -341,9 +348,31 @@ def main() -> int:
                 cfg, market, alerts_result,
                 dry_run=args.alerts_dry_run)
 
+    # v23: IV rank trend — built after screening so today's snapshot
+    # (recorded by attach_iv_rank during the run) is included. Runs on
+    # the recorded history only; needs no network and never changes the
+    # gates. Skipped when iv_rank is disabled in config.
+    iv_trend = None
+    if args.iv_trend:
+        ivc = cfg.get("iv_rank", {})
+        if not ivc.get("enabled", True):
+            print("[iv-trend] iv_rank.enabled is false in config — "
+                  "trend skipped")
+        else:
+            iv_trend = build_iv_trend_payload(
+                cfg["watchlist"], ivc.get("history_dir", "iv_history"),
+                cfg["strategy"]["dte_min"], cfg["strategy"]["dte_max"],
+                days=ivc.get("trend_days", 14),
+                min_observations=ivc.get("min_observations", 10))
+            ready = sum(1 for t in iv_trend["tickers"]
+                        if t["status"] == "ready")
+            print(f"[iv-trend] {ready}/{len(iv_trend['tickers'])} tickers "
+                  f"have a rankable trend window")
+
     payload = build_report_payload(
         {"signals": signals, "spreads": spreads,
-         "skipped": skipped, "errors": errors, "paper": paper}, cfg)
+         "skipped": skipped, "errors": errors, "paper": paper,
+         "iv_trend": iv_trend}, cfg)
     md_path, json_path = write_reports(payload, args.out_dir)
     print(f"\nwrote {md_path}\nwrote {json_path}")
     print(f"{len(signals)} signal(s), {len(spreads)} spread(s), "
