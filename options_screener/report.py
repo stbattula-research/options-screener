@@ -4,6 +4,7 @@ import json
 from datetime import date
 
 from options_screener.ivtrend import render_iv_trend_markdown
+from options_screener.term import render_term_markdown
 
 DISCLAIMER = (
     "Disclaimer: this report is for education and research only — not financial "
@@ -75,6 +76,7 @@ def build_report_payload(results: dict, cfg: dict, as_of: str | None = None) -> 
                         "min_credit_fraction")} if spread_cfg else None,
             "earnings": cfg.get("earnings", {}),
             "dividends": cfg.get("dividends", {}),
+            "term_structure": cfg.get("term_structure", {}),
             "paper": cfg.get("paper", {}).get("enabled", False),
         },
         "disclaimer": DISCLAIMER,
@@ -86,6 +88,8 @@ def build_report_payload(results: dict, cfg: dict, as_of: str | None = None) -> 
     }
     if results.get("iv_trend") is not None:
         payload["iv_trend"] = results["iv_trend"]
+    if results.get("term_structure") is not None:
+        payload["term_structure"] = results["term_structure"]
     return payload
 
 
@@ -302,6 +306,10 @@ def render_markdown(payload: dict) -> str:
     if trend is not None:
         lines.extend(render_iv_trend_markdown(trend))
 
+    term = payload.get("term_structure")
+    if term is not None:
+        lines.extend(render_term_markdown(term))
+
     if payload["skipped"]:
         lines.append("## No signal (why)")
         lines.append("")
@@ -336,6 +344,15 @@ def render_markdown(payload: dict) -> str:
         "not N calendar days — a snapshot exists only on days the screener "
         "ran and found a candidate. Descriptive only: it never changes the "
         "gates, never fires an alert, and a rising trend is not a signal "
+        "to sell premium.",
+        "- **IV term structure** (`--term-structure`): each signal's "
+        "~30-delta put IV at 30-45 DTE against the same delta at a longer "
+        "expiry (60-90 DTE by default), with the slope and a plain-words "
+        "reading. Both IVs are the chain's own implied vols at the strike "
+        "closest to −0.30 delta, so moneyness is held constant and only "
+        "the term varies; the long leg is a reading, not a tradable "
+        "candidate. A slope inside ±2% reads as flat — chain IVs are "
+        "noisy. Descriptive only: a 'front rich' reading is not a signal "
         "to sell premium.",
         "- Bull put spreads: the short leg is the CSP candidate from the table "
         "above; the long leg is the cheaper same-expiry put, 2–6% of the short "

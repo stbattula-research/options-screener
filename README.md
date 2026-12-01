@@ -571,6 +571,36 @@ only two snapshots. A window with no IV range at all prints "no range
 (flat)" instead of a fake rank. Tickers with no snapshots appear too —
 a missing history is visible, not silently dropped.
 
+## IV term structure (v24)
+
+The screener only reads the 30–45 DTE band, and the v14/v23 rank and
+trend only describe that band. A premium seller also wants to know
+whether the premium on offer there is expensive or cheap *relative to
+longer-dated options on the same ticker*: equity/index IV term
+structure normally slopes upward (longer-dated IV higher), so a flat or
+inverted slope means the front of the curve is relatively rich, and a
+steep slope means the front is relatively cheap. `python screener.py
+--term-structure` appends an "IV term structure" section to the daily
+report: for each ticker with a signal, the ~30-delta put IV at 30–45
+DTE against the ~30-delta put IV at a longer expiry (60–90 DTE by
+default, config `term_structure:`), the slope in percent, and a
+plain-words reading — "front rich" (slope below −2%), "flat" (inside
+±2%, the chain-noise deadband), "normal upward slope" (up to +10%),
+or "steep upward slope" (above +10%).
+
+Both IVs are the chain's own implied vols at the strike whose
+Black-Scholes delta is closest to −0.30, so moneyness is held constant
+and only the term varies. The long leg is a reading, not a tradable
+candidate — it passes the same liquidity filters as a signal but no
+premium gate — and a ticker with no liquid ~30-delta put at the long
+expiry gets no reading at all ("unavailable" with its reason), never a
+guessed one. Only tickers with a signal get a row: the slope needs a
+short-dated IV to compare against, and a skipped ticker has none. The
+section is descriptive only, and the report says so: it never changes
+the gates, never fires an alert, and a "front rich" reading is not a
+signal to sell premium — the front can stay rich, and a cheap front
+can still be a bad trade on its own terms.
+
 ## Roadmap
 
 - v2: ✅ bull-put-spread signals (shipped 2026-10-10); ✅ model-based
@@ -735,6 +765,15 @@ a missing history is visible, not silently dropped.
   "no range (flat)", not a fake rank. A real yfinance run the same day
   showed SPY's own history at 2 snapshots — rising, warming up
   (2/10) — and honest warming-up rows for the rest.)
+- v24: ✅ IV term structure (shipped 2026-12-01: `python screener.py
+  --term-structure` appends an "IV term structure" section — each
+  signal's ~30-delta put IV at 30-45 DTE vs the same delta at a longer
+  expiry (60-90 DTE by default), with the slope in percent and a
+  plain-words reading (front rich / flat / normal upward slope / steep
+  upward slope, with a ±2% flat deadband). Descriptive only: it never
+  changes the gates or fires an alert; a ticker with no liquid
+  ~30-delta put at the long expiry renders "unavailable", never a
+  guessed reading.)
 - v6: ✅ IV-regime split (shipped 2026-10-24: `python backtest.py --regimes`
   splits each ticker's backtest trades into low/high entry-IV regimes at that
   ticker's median entry IV and reports win rate, P&L, and drawdown per regime

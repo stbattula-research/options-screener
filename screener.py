@@ -35,6 +35,8 @@ from options_screener.ivtrend import build_iv_trend_payload
 from options_screener.report import build_report_payload, write_reports
 from options_screener.signals import exit_plan, find_candidates
 from options_screener.spreads import find_spreads, spread_exit_plan
+from options_screener.term import (build_term_payload, build_term_row,
+                                   iv_at_target_delta)
 from options_screener.vol import hv_range
 
 
@@ -123,7 +125,41 @@ def screen_ticker(ticker: str, cfg: dict) -> dict:
                            "earnings": best.get("earnings"),
                            "dividends": best.get("dividends")})
     return {"status": "signal", "signal": best, "spread": spread,
-            "marks": marks, "underlying": round(underlying, 2)}
+            "marks": marks, "underlying": round(underlying, 2),
+            "expirations": expirations}
+
+
+def term_structure_for(ticker: str, signal: dict, expirations: list,
+                       cfg: dict) -> dict:
+    """One ticker's term-structure row: the signal's short-dated IV vs the
+    ~30-delta put IV at a longer expiry (config term_structure: band).
+
+    Never raises: a missing long expiry or chain renders the row
+    "unavailable" with its reason, and a long chain with no liquid
+    ~30-delta put renders the same — a missing reading is never a
+    guessed one, and one ticker's failure never kills the run.
+    """
+    tcfg = cfg.get("term_structure", {}) or {}
+    lo, hi = tcfg.get("long_dte_min", 60), tcfg.get("long_dte_max", 90)
+    try:
+        long_expiry, long_dte = pick_expiry(expirations, lo, hi)
+        puts = get_put_chain(ticker, long_expiry)
+    except DataError as exc:
+        return build_term_row(ticker, signal["iv"], signal["dte"],
+                              None, None, None, reason=str(exc))
+    strat = cfg["strategy"]
+    long_iv = iv_at_target_delta(
+        puts, signal["underlying"], long_dte,
+        target_delta=strat["target_delta"],
+        delta_tolerance=strat["delta_tolerance"],
+        risk_free_rate=cfg["risk_free_rate"], cfg=cfg)
+    if long_iv is None:
+        return build_term_row(ticker, signal["iv"], signal["dte"],
+                              long_expiry, long_dte, None,
+                              reason="no liquid ~30-delta put at the "
+                                     "long expiry")
+    return build_term_row(ticker, signal["iv"], signal["dte"],
+                          long_expiry, long_dte, long_iv)
 
 
 def run_paper_tracking(payload: dict, cfg: dict, market: dict,
@@ -280,6 +316,13 @@ def main() -> int:
                          "iv_rank.trend_days), direction, sparkline, and "
                          "today's rank inside that window (descriptive "
                          "only; never changes the gates)")
+    ap.add_argument("--term-structure", action="store_true",
+                    help="append the IV term structure section: each "
+                         "signal's ~30-delta IV at 30-45 DTE vs the same "
+                         "delta at a longer expiry (config "
+                         "term_structure: band), with the slope and a "
+                         "plain-words reading (descriptive only; never "
+                         "changes the gates)")
     args = ap.parse_args()
 
     with open(args.config) as f:
@@ -311,7 +354,8 @@ def main() -> int:
             skipped.append({"ticker": res["ticker"], "reason": res["reason"]})
             print(f"[skip] {ticker}: {res['reason'][:90]}")
         market[ticker] = {"marks": res["marks"],
-                          "underlying": res["underlying"]}
+                          "underlying": res["underlying"],
+                          "expirations": res.get("expirations")}
 
     signals.sort(key=lambda s: s["annualized_yield"] or 0, reverse=True)
     spreads.sort(key=lambda s: s["roi"], reverse=True)
@@ -369,10 +413,33 @@ def main() -> int:
             print(f"[iv-trend] {ready}/{len(iv_trend['tickers'])} tickers "
                   f"have a rankable trend window")
 
+    # v24: IV term structure — built after screening, one extra chain
+    # fetch per signal ticker (the long expiry). Only tickers with a
+    # signal get a row: the slope needs a short-dated IV to compare
+    # against, and a skipped ticker has none. A ticker whose long
+    # expiry or chain is missing renders "unavailable" with its reason.
+    term_structure = None
+    if args.term_structure:
+        tcfg = cfg.get("term_structure", {}) or {}
+        band = [tcfg.get("long_dte_min", 60), tcfg.get("long_dte_max", 90)]
+        rows = []
+        for s in signals:
+            exps = market[s["ticker"]].get("expirations")
+            if not exps:
+                rows.append(build_term_row(
+                    s["ticker"], s["iv"], s["dte"], None, None, None,
+                    reason="no expirations listed"))
+                continue
+            rows.append(term_structure_for(s["ticker"], s, exps, cfg))
+        term_structure = build_term_payload(rows, band)
+        ready = sum(1 for r in rows if r["status"] == "ready")
+        print(f"[term] {ready}/{len(rows)} tickers have a long-expiry "
+              f"IV reading")
+
     payload = build_report_payload(
         {"signals": signals, "spreads": spreads,
          "skipped": skipped, "errors": errors, "paper": paper,
-         "iv_trend": iv_trend}, cfg)
+         "iv_trend": iv_trend, "term_structure": term_structure}, cfg)
     md_path, json_path = write_reports(payload, args.out_dir)
     print(f"\nwrote {md_path}\nwrote {json_path}")
     print(f"{len(signals)} signal(s), {len(spreads)} spread(s), "
