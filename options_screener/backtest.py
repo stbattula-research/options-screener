@@ -60,13 +60,16 @@ def estimate_iv(prices, day, window, multiplier, fallback):
     return rv * multiplier
 
 
-def simulate_trade(prices, entry_day, dte, sigma, cfg, exits=None):
+def simulate_trade(prices, entry_day, dte, sigma, cfg, exits=None,
+                   target_delta=None):
     """Simulate one short-put trade from entry through its first exit.
 
     Requires entry_day + dte < len(prices). Returns a trade dict; per-share
     premiums are scaled to a 1-contract position in `pnl_per_contract`.
     `exits` optionally overrides cfg["exits"] (used by the sensitivity
-    sweep); the caller's cfg dict is never mutated.
+    sweep); the caller's cfg dict is never mutated. `target_delta`
+    optionally overrides cfg["strategy"]["target_delta"] (used by the
+    v25 delta sweep); the caller's cfg dict is never mutated either.
     """
     r = cfg["risk_free_rate"]
     strat = cfg["strategy"]
@@ -77,7 +80,8 @@ def simulate_trade(prices, entry_day, dte, sigma, cfg, exits=None):
 
     S = prices[entry_day]
     T = dte / 365.0
-    K = strike_for_delta(S, T, r, sigma, strat["target_delta"])
+    delta = target_delta if target_delta is not None else strat["target_delta"]
+    K = strike_for_delta(S, T, r, sigma, delta)
     premium = bs_put_value(S, K, T, r, sigma)  # per share received
     entry_delta = bs_put_delta(S, K, T, r, sigma)
 
@@ -121,7 +125,7 @@ def simulate_trade(prices, entry_day, dte, sigma, cfg, exits=None):
 
 
 def _run_simulation(prices, cfg, exits=None, earnings_gate=None,
-                    start_day=None):
+                    start_day=None, target_delta=None):
     """Shared simulation loop. Returns (trades, skipped_entries).
 
     `earnings_gate`, when given, is a callable (entry_day, dte) -> an
@@ -136,6 +140,10 @@ def _run_simulation(prices, cfg, exits=None, earnings_gate=None,
     Callers that need a later universe — the v16 regime filter, whose
     trailing-median threshold needs a warmup — pass a later start so the
     plain and filtered runs attempt entries over the same days.
+
+    `target_delta` overrides cfg["strategy"]["target_delta"] for every
+    trade in the run (v25 delta sweep); the caller's cfg dict is never
+    mutated.
     """
     bt = cfg["backtest"]
     dte = bt.get("entry_dte") or (cfg["strategy"]["dte_min"]
@@ -155,13 +163,14 @@ def _run_simulation(prices, cfg, exits=None, earnings_gate=None,
                 continue
         sigma = estimate_iv(prices, day, window,
                             bt["iv_multiplier"], bt["iv_fallback"])
-        trade = simulate_trade(prices, day, dte, sigma, cfg, exits=exits)
+        trade = simulate_trade(prices, day, dte, sigma, cfg, exits=exits,
+                               target_delta=target_delta)
         trades.append(trade)
         day = max(trade["exit_day"] + 1, day + interval)
     return trades, skipped
 
 
-def simulate(prices, cfg, exits=None, start_day=None):
+def simulate(prices, cfg, exits=None, start_day=None, target_delta=None):
     """Run the strategy over a price series. Returns a list of trade dicts.
 
     Entries are attempted every `entry_interval_days` trading days (one
@@ -171,9 +180,12 @@ def simulate(prices, cfg, exits=None, start_day=None):
     `start_day` overrides the first entry-attempt day (default: the first
     day with trailing history for the IV proxy); the v16 regime filter
     passes its warmup day so plain and filtered runs share one universe.
+    `target_delta` overrides cfg["strategy"]["target_delta"] (v25 delta
+    sweep), without mutating cfg.
     """
     trades, _ = _run_simulation(prices, cfg, exits=exits,
-                                start_day=start_day)
+                                start_day=start_day,
+                                target_delta=target_delta)
     return trades
 
 
@@ -2827,6 +2839,219 @@ def render_structure_compare_markdown(payload):
         if reading:
             lines.append(reading)
             lines.append("")
+    lines.append("## Assumptions & limitations")
+    lines.append("")
+    for a in payload["assumptions"]:
+        lines.append(f"- {a}")
+    lines.append("")
+    lines.append("_Educational research tool, not financial advice. Options "
+                 "involve substantial risk of loss; paper-trade before "
+                 "risking capital._")
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Delta-target sensitivity sweep (v25)
+#
+# The screener's entry rule is a ~30-delta short put, but -0.30 is a
+# convention, not a validated truth. The sweep re-runs the same CSP
+# simulation over a grid of target deltas and ranks the outcomes, so
+# the report can answer: is the default near the top (robust), or does
+# performance move sharply with the strike choice?
+#
+# A delta target changes three things at once, and the report shows
+# all three, because ranking on total P&L alone would mislead:
+#   1. Premium: a deeper delta (more negative, strike closer to spot)
+#      collects more premium per trade.
+#   2. Capital at risk: the same deeper strike ties up more cash
+#      (strike x 100 per contract) — so avg return on risk is printed
+#      next to total P&L, and a deeper delta has to earn its extra
+#      premium on extra capital.
+#   3. Assignment: a deeper strike is breached more often — the
+#      assigned count per delta is printed, from the trade log's
+#      "assigned" flag (expired in the money).
+# Entry days can shift across deltas because exit timing differs (the
+# same caveat as the v7 spread sweep), so per-delta trade counts can
+# differ slightly; the clean comparison is per-trade (avg P&L, avg
+# RoR, assignment share), not the count.
+#
+# Honest limit, carried in the payload and the report: the model prices
+# every strike at the SAME flat IV (the trailing-realized-vol proxy).
+# Real markets do not — downside skew raises the IV of far-OTM puts,
+# so the flat model UNDERSTATES shallow-delta premiums relative to
+# deep ones (v7 measured the skew direction on spreads). The shallow
+# end of this sweep is therefore the most model-sensitive, and the
+# ranking describes the model, not a market. Nothing here changes the
+# live screener's -0.30 target; any change is Sai's call, not a cron
+# decision.
+#
+# Model-based like the rest of the backtester: Black-Scholes premiums
+# against the trailing-realized-vol IV proxy, no commissions/slippage.
+# Signals only — never places orders, holds no broker credentials.
+# ---------------------------------------------------------------------------
+
+DEFAULT_DELTA_GRID = {
+    "deltas": [-0.20, -0.25, -0.30, -0.35, -0.40],
+}
+
+
+def delta_key(target_delta):
+    """Human + JSON-friendly key for one delta target."""
+    return f"delta={target_delta:.2f}"
+
+
+def default_delta_key(cfg):
+    """The delta key matching the config's current target delta."""
+    return delta_key(cfg["strategy"]["target_delta"])
+
+
+def sweep_deltas(prices, cfg, deltas):
+    """Run the simulation once per target delta in `deltas`.
+
+    Returns {delta_key: {"trades": [...], "summary": {...},
+    "target_delta": float}}. The config's own strategy dict is never
+    mutated by the overrides; entries, DTE, IV proxy and exit rules
+    are identical across deltas — only the strike rule changes.
+    """
+    out = {}
+    for d in deltas:
+        trades = simulate(prices, cfg, target_delta=d)
+        out[delta_key(d)] = {
+            "trades": trades,
+            "summary": summarize(trades),
+            "target_delta": d,
+        }
+    return out
+
+
+def rank_delta_sweep(sweep_results, default_key):
+    """Rank delta targets by total P&L, flagging the config default.
+
+    Returns a list of rows sorted by total_pnl desc, each with
+    `delta_vs_default` (target P&L minus default-target P&L) and
+    `assigned` (trades that expired in the money). Rows carry their
+    rank, like rank_sweep.
+    """
+    default_total = sweep_results[default_key]["summary"]["total_pnl"]
+    rows = []
+    for key, res in sweep_results.items():
+        s = res["summary"]
+        rows.append({
+            "key": key,
+            "target_delta": res["target_delta"],
+            "summary": s,
+            "assigned": sum(1 for t in res["trades"] if t["assigned"]),
+            "is_default": key == default_key,
+            "delta_vs_default": round(s["total_pnl"] - default_total, 2),
+        })
+    rows.sort(key=lambda r: r["summary"]["total_pnl"], reverse=True)
+    for i, r in enumerate(rows, 1):
+        r["rank"] = i
+    return rows
+
+
+def build_delta_sweep_payload(sweeps, cfg, deltas):
+    """sweeps: {ticker: ranked rows} -> JSON-serializable report payload."""
+    return {
+        "mode": "delta-target sensitivity sweep",
+        "deltas": deltas,
+        "strategy": "cash-secured puts, "
+                    f"{cfg['backtest'].get('entry_dte') or 'mid-band'} DTE",
+        "assumptions": ASSUMPTIONS + [
+            "Sweep varies ONLY the short-put target delta; entries, DTE, "
+            "IV proxy and exit rules are identical across deltas.",
+            "A deeper (more negative) delta collects more premium per "
+            "trade but ties up more cash-secured capital (strike x 100) "
+            "and is assigned more often — read avg return on risk and "
+            "the assigned count next to total P&L, not P&L alone.",
+            "Rankings are by model total P&L per contract and are not "
+            "expected returns; use them to check robustness (default "
+            "near the top, smooth neighbors), not to pick a 'winner'.",
+            "The model prices every strike at the SAME flat IV proxy. "
+            "Real downside skew raises far-OTM put IV, so the flat "
+            "model understates shallow-delta premiums relative to deep "
+            "ones (v7 measured the skew direction on spreads) — the "
+            "shallow end of this sweep is the most model-sensitive.",
+            "Entry days can shift across deltas because exit timing "
+            "differs; compare per-trade figures (avg P&L, avg RoR, "
+            "assignment share), not trade counts.",
+        ],
+        "tickers": sweeps,
+    }
+
+
+def _delta_row_md(row):
+    s = row["summary"]
+    mark = " ★ default" if row["is_default"] else ""
+    assigned = (f"{row['assigned']}/{s['trades']}"
+                if s["trades"] else "—")
+    if s["trades"] == 0:
+        return (f"| {row['rank']} | `{row['key']}`{mark} | 0 | — | — | — |"
+                f" — | — | — | — |")
+    return (f"| {row['rank']} | `{row['key']}`{mark} | {s['trades']} | "
+            f"{s['win_rate']:.1%} | ${s['total_pnl']:+,.2f} | "
+            f"${row['delta_vs_default']:+,.2f} | "
+            f"{s['avg_return_on_risk']:+.2%} | ${s['worst_trade']:+,.2f} | "
+            f"${s['max_drawdown']:,.2f} | {assigned} |")
+
+
+def render_delta_sweep_markdown(payload):
+    """Human-readable delta-target sweep report."""
+    lines = ["# Options Screener — Delta-Target Sensitivity Sweep "
+             "(research only)",
+             "",
+             "> **Model-based simulation.** Premiums are priced with "
+             "Black-Scholes against an IV proxy (trailing realized vol x "
+             "1.15) — this is NOT historical option-chain data. The sweep "
+             "answers one question: is the screener's −0.30-delta entry "
+             "rule robust, or does performance hinge on the strike "
+             "choice? A deeper delta collects more premium on more "
+             "capital at risk — read avg return on risk and the "
+             "assigned count next to total P&L.",
+             "",
+             f"**Strategy:** {payload['strategy']}",
+             f"**Deltas swept:** "
+             + ", ".join(f"{d:.2f}" for d in payload["deltas"]) + ".",
+             ""]
+    for ticker, rows in payload["tickers"].items():
+        lines.append(f"## {ticker}")
+        lines.append("")
+        lines.append("| Rank | Target delta | Trades | Win rate | Total P&L | "
+                     "Δ vs default | Avg RoR | Worst | Max DD | Assigned |")
+        lines.append("|------|--------------|--------|----------|-----------|"
+                     "--------------|---------|-------|--------|----------|")
+        for row in rows:
+            lines.append(_delta_row_md(row))
+        best, default_rows = rows[0], [r for r in rows if r["is_default"]]
+        lines.append("")
+        lines.append(f"Best: `{best['key']}` at "
+                     f"${best['summary']['total_pnl']:+,.2f} total "
+                     f"(avg RoR {best['summary']['avg_return_on_risk']:+.2%}). "
+                     f"Default (`{default_rows[0]['key']}`) ranks "
+                     f"#{default_rows[0]['rank']} of {len(rows)} "
+                     f"(${default_rows[0]['summary']['total_pnl']:+,.2f}, "
+                     f"avg RoR "
+                     f"{default_rows[0]['summary']['avg_return_on_risk']:+.2%}).")
+        lines.append("")
+    lines.append("## How to read this")
+    lines.append("")
+    lines.append("- Default near the top with smooth neighbors → the "
+                 "−0.30 target is robust, not overfit to one strike.")
+    lines.append("- A deeper delta winning on total P&L but losing on avg "
+                 "return on risk is not a win — it bought the extra "
+                 "premium with extra capital at risk. A shallower delta "
+                 "winning on RoR but losing on total P&L collected less "
+                 "per trade on less capital.")
+    lines.append("- Watch the Assigned column: a deeper delta's premium "
+                 "is partly payment for taking the shares more often. "
+                 "The backtest settles assignment at intrinsic with no "
+                 "follow-on trade, so frequent assignment is a cost "
+                 "this table shows but does not price.")
+    lines.append("- The flat-IV model understates shallow-delta premiums "
+                 "(real skew lifts far-OTM put IV), so treat the "
+                 "shallow end as the model's floor, not the market's.")
+    lines.append("")
     lines.append("## Assumptions & limitations")
     lines.append("")
     for a in payload["assumptions"]:

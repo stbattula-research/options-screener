@@ -11,8 +11,9 @@ Signals only. This tool never places orders and holds no broker credentials.
 Usage:
     python backtest.py [--config config.yaml] [--out-dir reports]
                        [--ticker SPY | --all] [--years 3] [--sweep]
-                       [--regimes] [--regime-compare] [--spreads]
-                       [--spread-widths] [--earnings-calendar calendar.json]
+                       [--delta-sweep] [--regimes] [--regime-compare]
+                       [--spreads] [--spread-widths]
+                       [--earnings-calendar calendar.json]
     Combine --spreads with --earnings-calendar for the v11
     earnings-aware spread backtest (plain vs gated per skew).
     Combine --spreads with --dividend-calendar for the v19
@@ -37,6 +38,11 @@ Usage:
     the SAME entry-attempt schedule (v20: same strikes, same DTE, same
     exits — the only difference is the structure) and reports both side
     by side, with avg max loss per contract next to avg P&L per trade.
+    --delta-sweep runs the v25 delta-target sensitivity sweep: one CSP
+    simulation per target delta in delta_sweep: (-0.20 to -0.40),
+    ranked by model total P&L with the config default flagged, avg
+    return on risk and assigned count next to P&L (a deeper delta
+    collects more premium on more capital at risk).
 """
 
 import argparse
@@ -47,12 +53,14 @@ from datetime import date
 
 import yaml
 
-from options_screener.backtest import (DEFAULT_REGIME_FILTER,
+from options_screener.backtest import (DEFAULT_DELTA_GRID,
+                                       DEFAULT_REGIME_FILTER,
                                        DEFAULT_SPREAD_BACKTEST,
                                        DEFAULT_SPREAD_WIDTH_SWEEP,
                                        DEFAULT_STRUCTURE_COMPARE,
                                        DEFAULT_SWEEP_GRID,
                                        build_backtest_payload,
+                                       build_delta_sweep_payload,
                                        build_earnings_payload,
                                        build_regime_compare_payload,
                                        build_regime_filter_multiwindow_payload,
@@ -67,9 +75,11 @@ from options_screener.backtest import (DEFAULT_REGIME_FILTER,
                                        compare_regime_filter,
                                        compare_regime_splits,
                                        compare_structures,
-                                       default_sweep_key, rank_sweep,
+                                       default_delta_key, default_sweep_key,
+                                       rank_delta_sweep, rank_sweep,
                                        parse_regime_windows,
                                        render_backtest_markdown,
+                                       render_delta_sweep_markdown,
                                        render_earnings_markdown,
                                        render_regime_compare_markdown,
                                        render_regime_filter_markdown,
@@ -88,7 +98,7 @@ from options_screener.backtest import (DEFAULT_REGIME_FILTER,
                                        simulate_spreads_earnings_aware,
                                        split_by_iv_regime,
                                        summarize, summarize_spreads,
-                                       sweep_exit_rules,
+                                       sweep_deltas, sweep_exit_rules,
                                        sweep_skew_spreads,
                                        sweep_width_spreads)
 from options_screener.data import (DataError, get_closes,
@@ -149,7 +159,7 @@ def backtest_ticker(ticker, cfg, years, sweep=False, regimes=False,
                     spreads=False, spread_widths=False,
                     earnings_calendar=None, dividend_calendar=None,
                     regime_filter=False, offset_years=0,
-                    structure_compare=False):
+                    structure_compare=False, delta_sweep=False):
     if structure_compare:
         closes = get_closes(ticker, period=f"{years}y")
         sc = cfg.get("structure_compare") or DEFAULT_STRUCTURE_COMPARE
@@ -212,6 +222,10 @@ def backtest_ticker(ticker, cfg, years, sweep=False, regimes=False,
                 "filtered": filt,
                 "calendar_dates": len(earnings_calendar.get(ticker, []))}
     closes = get_closes(ticker, period=f"{years}y")
+    if delta_sweep:
+        grid = cfg.get("delta_sweep") or DEFAULT_DELTA_GRID
+        results = sweep_deltas(closes, cfg, grid["deltas"])
+        return rank_delta_sweep(results, default_delta_key(cfg))
     if spread_widths:
         sw = cfg.get("spread_width_sweep") or DEFAULT_SPREAD_WIDTH_SWEEP
         return sweep_width_spreads(closes, cfg, sw["widths"], sw["skew"])
@@ -257,6 +271,10 @@ def main() -> int:
     ap.add_argument("--sweep", action="store_true",
                     help="run the exit-rule sensitivity sweep instead of the "
                          "plain backtest (grid from backtest_sweep: in config)")
+    ap.add_argument("--delta-sweep", action="store_true",
+                    help="run the delta-target sensitivity sweep instead of "
+                         "the plain backtest (grid from delta_sweep: in "
+                         "config; v25)")
     ap.add_argument("--regimes", action="store_true",
                     help="split the plain backtest into low/high entry-IV "
                          "regimes at each ticker's median entry IV "
@@ -406,7 +424,8 @@ def main() -> int:
                                   dividend_calendar=dividend_calendar,
                                   regime_filter=args.regime_filter,
                                   offset_years=args.offset_years,
-                                  structure_compare=args.structure_compare)
+                                  structure_compare=args.structure_compare,
+                                  delta_sweep=args.delta_sweep)
             results[ticker] = res
             if args.structure_compare:
                 c, s = res["csp"]["summary"], res["spread"]["summary"]
@@ -497,6 +516,16 @@ def main() -> int:
                       f"${best['summary']['total_pnl']:+,.2f}; default ranks "
                       f"#{default['rank']}/{len(res)} "
                       f"(${default['summary']['total_pnl']:+,.2f})")
+            elif args.delta_sweep:
+                best = res[0]
+                default = next(r for r in res if r["is_default"])
+                print(f"[{ticker}] best {best['key']} "
+                      f"${best['summary']['total_pnl']:+,.2f} "
+                      f"(avg RoR "
+                      f"{best['summary']['avg_return_on_risk']:+.2%}); "
+                      f"default ranks #{default['rank']}/{len(res)} "
+                      f"(${default['summary']['total_pnl']:+,.2f}, "
+                      f"{default['assigned']} assigned)")
             else:
                 s = res["summary"]
                 print(f"[{ticker}] {s['trades']} trades, win {s['win_rate']}, "
@@ -606,6 +635,12 @@ def main() -> int:
         payload = build_sweep_payload(results, cfg, grid)
         md_path, json_path = write_reports(payload, args.out_dir, "backtest-sweep",
                                            render_sweep_markdown)
+    elif args.delta_sweep:
+        grid = cfg.get("delta_sweep") or DEFAULT_DELTA_GRID
+        payload = build_delta_sweep_payload(results, cfg, grid["deltas"])
+        md_path, json_path = write_reports(payload, args.out_dir,
+                                           "backtest-delta-sweep",
+                                           render_delta_sweep_markdown)
     else:
         payload = build_backtest_payload(results, cfg)
         md_path, json_path = write_backtest_reports(payload, args.out_dir)

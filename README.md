@@ -601,6 +601,37 @@ the gates, never fires an alert, and a "front rich" reading is not a
 signal to sell premium — the front can stay rich, and a cheap front
 can still be a bad trade on its own terms.
 
+## Delta-target sensitivity sweep (v25)
+
+The screener sells a ~30-delta put because −0.30 is the standard
+cash-secured-put target — but it is a convention, not a validated
+truth. `python backtest.py --delta-sweep` re-runs the CSP simulation
+once per target delta in the `delta_sweep:` grid (−0.20, −0.25, −0.30,
+−0.35, −0.40 by default) and ranks the targets by model total P&L,
+with the config default flagged — the same robustness question the v5
+exit-rule sweep asks of the exits, applied to the strike rule.
+
+A delta target changes three things at once, and the report shows all
+three, because ranking on total P&L alone would mislead: a deeper
+delta (strike closer to spot) collects more premium per trade; the
+same strike ties up more cash-secured capital (strike × 100 per
+contract), so avg return on risk is printed next to total P&L; and a
+deeper strike is breached more often, so the assigned count (trades
+that expired in the money) is printed per delta. A deeper delta
+winning on total P&L but losing on avg return on risk bought its
+extra premium with extra capital — not a win. Entry days can shift
+across deltas because exit timing differs, so the clean comparison is
+per-trade (avg P&L, avg RoR, assignment share), not the trade count.
+
+The honest limit is the flat-IV model: every strike is priced at the
+same IV proxy, but real downside skew raises far-OTM put IV, so the
+model understates shallow-delta premiums relative to deep ones (v7
+measured the skew direction on spreads). The shallow end of the sweep
+is therefore the most model-sensitive, and the ranking describes the
+model, not a market. The sweep is descriptive only: it never changes
+the live screener's −0.30 target, and any change is the owner's call,
+not a cron decision.
+
 ## Roadmap
 
 - v2: ✅ bull-put-spread signals (shipped 2026-10-10); ✅ model-based
@@ -774,6 +805,17 @@ can still be a bad trade on its own terms.
   changes the gates or fires an alert; a ticker with no liquid
   ~30-delta put at the long expiry renders "unavailable", never a
   guessed reading.)
+- v25: ✅ delta-target sensitivity sweep (shipped 2026-12-03: `python
+  backtest.py --delta-sweep` re-runs the CSP simulation once per target
+  delta (−0.20 to −0.40) and ranks the targets by model total P&L,
+  marking the config default (−0.30) — the same robustness check the
+  v5 exit-rule sweep runs on the exits, applied to the strike rule.
+  The report prints avg return on risk and the assigned count next to
+  total P&L, because a deeper delta collects more premium on more
+  cash-secured capital and is assigned more often; the flat-IV model
+  understates shallow-delta premiums (real skew lifts far-OTM put
+  IV), so the shallow end is the most model-sensitive. Descriptive
+  only — it never changes the live −0.30 target.)
 - v6: ✅ IV-regime split (shipped 2026-10-24: `python backtest.py --regimes`
   splits each ticker's backtest trades into low/high entry-IV regimes at that
   ticker's median entry IV and reports win rate, P&L, and drawdown per regime

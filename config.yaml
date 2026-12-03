@@ -107,6 +107,18 @@ backtest_sweep:
   loss_multiples: [1.5, 2.0, 3.0]      # manage when cost-to-close hits this x premium
   manage_dtes: [14, 21]                # exit/roll at this DTE
 
+# v25 delta-target sensitivity sweep: re-runs the CSP simulation once per
+# target delta to check whether the strategy.target_delta default (-0.30)
+# is robust or overfit. A deeper delta collects more premium per trade but
+# ties up more cash-secured capital (strike x 100) and is assigned more
+# often — the report ranks by total P&L and prints avg return on risk and
+# the assigned count next to it, so a deeper delta has to earn its extra
+# premium on extra capital. Grid values are intentionally coarse — a
+# robustness check, not an optimizer. Run: python backtest.py
+# --delta-sweep --ticker SPY
+delta_sweep:
+  deltas: [-0.20, -0.25, -0.30, -0.35, -0.40]
+
 # v7 skew-aware spread backtest: re-runs the bull-put-spread simulation once
 # per skew value (same entries/strikes/exits, only leg pricing changes) to
 # isolate the skew effect on net credit and on the live 1/3-width credit
