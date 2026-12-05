@@ -632,6 +632,30 @@ model, not a market. The sweep is descriptive only: it never changes
 the live screener's −0.30 target, and any change is the owner's call,
 not a cron decision.
 
+## Multi-ticker delta-target comparison (v26)
+
+v25 asked whether −0.30 is a robust strike rule on one ticker, and on
+SPY it ranked #4 of 5 — but one ticker and one window cannot say
+whether that is the rule or the ticker. `python backtest.py
+--delta-compare --all` runs the same v25 sweep for every ticker in the
+watchlist and compares the *pattern*: where the default ranks on each
+ticker, how much model P&L the best delta beats it by, and whether any
+one delta wins everywhere. Only within-ticker ranks and gaps are
+compared — absolute P&L levels differ across tickers (different
+prices, volatilities and trade counts), so the cross-ticker summary
+counts ranks and medians of gaps, never pooled P&L. A row is flagged
+thin when the default ran fewer than 10 trades; thin rows print but
+never count toward the summary.
+
+The same flat-IV caveat as v25 applies to every sweep in the
+comparison, and the comparison is descriptive only: a default that
+ranks top-2 on most tickers with a small median P&L gap is a robust
+convention; a default that ranks #4 or #5 almost everywhere is a rule
+worth re-examining — as a robustness question, never as an instruction
+to move the live target. If no single delta wins most tickers, the
+sweep is measuring ticker noise, not a better strike rule — that is
+itself the finding.
+
 ## Roadmap
 
 - v2: ✅ bull-put-spread signals (shipped 2026-10-10); ✅ model-based
@@ -816,6 +840,15 @@ not a cron decision.
   understates shallow-delta premiums (real skew lifts far-OTM put
   IV), so the shallow end is the most model-sensitive. Descriptive
   only — it never changes the live −0.30 target.)
+- v26: ✅ multi-ticker delta-target comparison (shipped 2026-12-05: `python
+  backtest.py --delta-compare --all` runs the v25 sweep per ticker across
+  the watchlist and compares where the default ranks on each ticker — how
+  often it ranks #1 / top-2, the median default rank, and the median
+  best-minus-default P&L / RoR / assigned gaps — to test whether v25's
+  SPY #4-of-5 reading generalizes. Only ranks and gaps are compared,
+  never absolute P&L across tickers; thin rows (<10 default trades) never
+  count toward the summary. Descriptive only — it never changes the live
+  −0.30 target.)
 - v6: ✅ IV-regime split (shipped 2026-10-24: `python backtest.py --regimes`
   splits each ticker's backtest trades into low/high entry-IV regimes at that
   ticker's median entry IV and reports win rate, P&L, and drawdown per regime

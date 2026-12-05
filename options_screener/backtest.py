@@ -306,8 +306,6 @@ def render_backtest_markdown(payload):
     return "\n".join(lines)
 
 
-
-
 # ---------------------------------------------------------------------------
 # IV-regime split (v6)
 #
@@ -3051,6 +3049,253 @@ def render_delta_sweep_markdown(payload):
     lines.append("- The flat-IV model understates shallow-delta premiums "
                  "(real skew lifts far-OTM put IV), so treat the "
                  "shallow end as the model's floor, not the market's.")
+    lines.append("")
+    lines.append("## Assumptions & limitations")
+    lines.append("")
+    for a in payload["assumptions"]:
+        lines.append(f"- {a}")
+    lines.append("")
+    lines.append("_Educational research tool, not financial advice. Options "
+                 "involve substantial risk of loss; paper-trade before "
+                 "risking capital._")
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# v26: multi-ticker delta-target comparison.
+#
+# v25 asked, for ONE ticker, whether the config default (-0.30) is a
+# robust strike rule or an overfit one. On SPY it ranked #4 of 5 — but one
+# ticker and one window cannot say whether that is the rule or the ticker.
+# v26 runs the same v25 sweep for every ticker in the watchlist and
+# compares the *pattern*: where does the default land on each ticker, how
+# much model P&L does the best delta beat it by, and does any one delta
+# win everywhere? Only within-ticker ranks and gaps are compared —
+# absolute P&L levels differ across tickers (different prices,
+# volatilities and trade counts), so the cross-ticker summary counts
+# ranks and medians of gaps, never pooled P&L. Same flat-IV caveat as
+# v25; descriptive only, the live -0.30 target is unchanged.
+# ---------------------------------------------------------------------------
+
+def compare_delta_sweeps(sweeps):
+    """Compare per-ticker delta-target sweeps by where the default lands.
+
+    `sweeps`: {ticker: ranked rows from rank_delta_sweep} -> {"rows":
+    [...], "summary": {...}}. Rows are ranked by the P&L gap (best
+    delta minus default), largest first — the gap is what the default
+    "leaves on the table" on that ticker, in model terms. A row is
+    "thin" when the default ran fewer than MIN_REGIME_TRADES trades —
+    its gaps are printed but must be read as noise, and thin rows never
+    count toward the cross-ticker summary.
+    """
+    rows = []
+    for ticker, ranked in sweeps.items():
+        defaults = [r for r in ranked if r["is_default"]]
+        default = defaults[0] if defaults else None
+        best = ranked[0] if ranked else None
+        d_sum = default["summary"] if default else None
+        b_sum = best["summary"] if best else None
+        measurable = (default is not None and best is not None
+                      and d_sum["trades"] > 0 and b_sum["trades"] > 0)
+        if measurable:
+            pnl_gap = round(b_sum["total_pnl"] - d_sum["total_pnl"], 2)
+            ror_gap = (round(b_sum["avg_return_on_risk"]
+                             - d_sum["avg_return_on_risk"], 4)
+                       if b_sum["avg_return_on_risk"] is not None
+                       and d_sum["avg_return_on_risk"] is not None else None)
+            assigned_gap = best["assigned"] - default["assigned"]
+        else:
+            pnl_gap = ror_gap = assigned_gap = None
+        rows.append({
+            "ticker": ticker,
+            "default_rank": default["rank"] if default else None,
+            "deltas_ranked": len(ranked),
+            "default_key": default["key"] if default else None,
+            "default_trades": d_sum["trades"] if d_sum else 0,
+            "default_total_pnl": d_sum["total_pnl"] if d_sum else None,
+            "default_avg_ror": (d_sum["avg_return_on_risk"]
+                                if d_sum else None),
+            "default_assigned": default["assigned"] if default else None,
+            "best_key": best["key"] if best else None,
+            "best_target_delta": best["target_delta"] if best else None,
+            "best_total_pnl": b_sum["total_pnl"] if b_sum else None,
+            "best_avg_ror": (b_sum["avg_return_on_risk"]
+                             if b_sum else None),
+            "best_assigned": best["assigned"] if best else None,
+            "pnl_gap": pnl_gap,
+            "ror_gap": ror_gap,
+            "assigned_gap": assigned_gap,
+            "thin": (not measurable
+                     or min(d_sum["trades"], b_sum["trades"])
+                     < MIN_REGIME_TRADES),
+        })
+    rows.sort(key=lambda r: (r["pnl_gap"] is None, -(r["pnl_gap"] or 0)))
+    readable = [r for r in rows if not r["thin"]]
+    best_tally = {}
+    for r in readable:
+        if r["best_key"] is not None:
+            best_tally[r["best_key"]] = best_tally.get(r["best_key"], 0) + 1
+    most_common_best = None
+    if best_tally:
+        most_common_best = max(best_tally.items(),
+                               key=lambda kv: kv[1])[0]
+    summary = {
+        "tickers_compared": len(rows),
+        "readable_tickers": len(readable),
+        "default_first": sum(1 for r in readable
+                             if r["default_rank"] == 1),
+        "default_top_two": sum(1 for r in readable
+                               if r["default_rank"] is not None
+                               and r["default_rank"] <= 2),
+        "median_default_rank": _median([r["default_rank"] for r in readable
+                                        if r["default_rank"] is not None]),
+        "median_pnl_gap": _median([r["pnl_gap"] for r in readable
+                                   if r["pnl_gap"] is not None]),
+        "median_ror_gap": _median([r["ror_gap"] for r in readable
+                                   if r["ror_gap"] is not None]),
+        "median_assigned_gap": _median([r["assigned_gap"] for r in readable
+                                        if r["assigned_gap"] is not None]),
+        "most_common_best": most_common_best,
+        "best_tally": best_tally,
+    }
+    return {"rows": rows, "summary": summary}
+
+
+def build_delta_compare_payload(sweeps, cfg, deltas):
+    """sweeps: {ticker: ranked rows} -> JSON-serializable report payload."""
+    compared = compare_delta_sweeps(sweeps)
+    return {
+        "mode": "Multi-ticker delta-target comparison",
+        "deltas": deltas,
+        "strategy": "cash-secured puts, "
+                    f"{cfg['backtest'].get('entry_dte') or 'mid-band'} DTE",
+        "assumptions": ASSUMPTIONS + [
+            "Each ticker runs the v25 sweep over the same delta grid; "
+            "only the within-ticker ranks and gaps (best minus default) "
+            "are compared across tickers. Absolute P&L levels are NOT "
+            "comparable across tickers — prices, volatilities and trade "
+            "counts differ — so the summary counts ranks and medians of "
+            "gaps, never pooled P&L.",
+            "A deeper (more negative) delta collects more premium per "
+            "trade but ties up more cash-secured capital (strike x 100) "
+            "and is assigned more often — read avg return on risk and "
+            "the assigned gap next to the P&L gap, not the P&L gap alone.",
+            "Rankings are by model total P&L per contract and are not "
+            "expected returns; use them to check robustness (default "
+            "near the top on most tickers, no single delta winning "
+            "everywhere), not to pick a 'winner'.",
+            "The model prices every strike at the SAME flat IV proxy. "
+            "Real downside skew raises far-OTM put IV, so the flat "
+            "model understates shallow-delta premiums relative to deep "
+            "ones (v7 measured the skew direction on spreads) — the "
+            "shallow end of each sweep is the most model-sensitive.",
+            "Entry days can shift across deltas because exit timing "
+            "differs; compare per-trade figures (avg P&L, avg RoR, "
+            "assignment share), not trade counts.",
+            "A row is flagged thin when the default ran fewer than "
+            f"{MIN_REGIME_TRADES} trades; thin gaps are printed but must "
+            "be read as noise, and thin rows never count toward the "
+            "cross-ticker summary.",
+        ],
+        "rows": compared["rows"],
+        "summary": compared["summary"],
+    }
+
+
+def render_delta_compare_markdown(payload):
+    """Human-readable multi-ticker delta-target comparison."""
+    lines = ["# Options Screener — Multi-Ticker Delta-Target Comparison "
+             "(research only)",
+             "",
+             "> **Model-based simulation.** Premiums are priced with "
+             "Black-Scholes against an IV proxy (trailing realized vol x "
+             "1.15) — this is NOT historical option-chain data. v25 "
+             "asked whether the screener's −0.30-delta entry rule is "
+             "robust on one ticker; this comparison asks whether that "
+             "answer generalizes across the watchlist. Only the "
+             "*pattern* is compared — where the default ranks on each "
+             "ticker and how much the best delta beats it by — never "
+             "absolute P&L across tickers.",
+             "",
+             f"**Strategy:** {payload['strategy']}",
+             f"**Deltas swept:** "
+             + ", ".join(f"{d:.2f}" for d in payload["deltas"]) + ".",
+             ""]
+    s = payload["summary"]
+    lines.append("## Cross-ticker summary")
+    lines.append("")
+    lines.append(f"- {s['tickers_compared']} tickers compared, "
+                 f"{s['readable_tickers']} with enough trades to read.")
+    if s["readable_tickers"]:
+        default_label = next((r["default_key"] for r in payload["rows"]
+                              if r["default_key"]), "—")
+        lines.append(f"- The default (`{default_label}`) ranks #1 on "
+                     f"{s['default_first']} of {s['readable_tickers']} "
+                     f"readable tickers and top-2 on "
+                     f"{s['default_top_two']} of "
+                     f"{s['readable_tickers']}; median default rank "
+                     f"#{s['median_default_rank']:.1f}.")
+        lines.append(f"- Median P&L gap (best delta minus default): "
+                     f"${s['median_pnl_gap']:+,.2f} per contract; median "
+                     f"RoR gap: {s['median_ror_gap']:+.2%} per trade; "
+                     f"median assigned gap: "
+                     f"{s['median_assigned_gap']:+.0f} assignments.")
+        if s["most_common_best"] is not None:
+            tally = s["best_tally"][s["most_common_best"]]
+            lines.append(f"- Most common best delta: "
+                         f"`{s['most_common_best']}` on {tally} of "
+                         f"{s['readable_tickers']} readable tickers"
+                         + (" — it wins most often, not everywhere."
+                            if tally < s["readable_tickers"] else "."))
+    else:
+        lines.append("- No ticker has enough trades to summarize — every "
+                     "row is thin. Run more years or more tickers before "
+                     "reading anything into this.")
+    lines.append("")
+    lines.append("## Per-ticker default standing (ranked by P&L gap)")
+    lines.append("")
+    lines.append("| Ticker | Default rank | Default P&L | Best delta | "
+                 "Best P&L | P&L gap | RoR gap | Assigned gap | Read |")
+    lines.append("|--------|--------------|-------------|------------|"
+                 "----------|---------|---------|--------------|------|")
+    for r in payload["rows"]:
+        rank = (f"#{r['default_rank']}/{r['deltas_ranked']}"
+                if r["default_rank"] is not None else "—")
+        lines.append(
+            f"| {r['ticker']} | {rank} | "
+            f"{_compare_cell(r['default_total_pnl'], '${:+,.2f}')} | "
+            f"{r['best_key'] or '—'} | "
+            f"{_compare_cell(r['best_total_pnl'], '${:+,.2f}')} | "
+            f"{_compare_cell(r['pnl_gap'], '${:+,.2f}')} | "
+            f"{_compare_cell(r['ror_gap'], '{:+.2%}')} | "
+            f"{_compare_cell(r['assigned_gap'], '{:+.0f}')} | "
+            f"{'thin ⚠' if r['thin'] else 'readable'} |")
+    lines.append("")
+    lines.append("## How to read this")
+    lines.append("")
+    lines.append("- Read the ranks and the gaps, not the levels: a $2,000 "
+                 "gap on a ticker that trades 40 times is a different "
+                 "pattern from a $2,000 gap on one that trades 12 times "
+                 "— the default rank and the RoR gap are the "
+                 "per-trade view; the P&L gap is the per-contract total.")
+    lines.append("- A default that ranks top-2 on most tickers with a "
+                 "small median P&L gap is a robust convention; a "
+                 "default that ranks #4 or #5 almost everywhere is a "
+                 "rule worth re-examining — but only as a robustness "
+                 "question, never as an instruction to move the live "
+                 "target.")
+    lines.append("- A large P&L gap with a near-zero or negative RoR gap "
+                 "is not a win for the best delta — it bought the extra "
+                 "premium with extra capital at risk. A large assigned "
+                 "gap says the same thing in a different currency: the "
+                 "deeper delta took the shares more often.")
+    lines.append("- If no single delta wins most tickers, the sweep is "
+                 "measuring ticker noise, not a better strike rule — "
+                 "that is itself the finding.")
+    lines.append("- Thin rows (⚠) say nothing. A default that ran 3 "
+                 "trades can rank anywhere by luck; the summary counts "
+                 "only readable rows.")
     lines.append("")
     lines.append("## Assumptions & limitations")
     lines.append("")

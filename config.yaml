@@ -116,6 +116,9 @@ backtest_sweep:
 # premium on extra capital. Grid values are intentionally coarse — a
 # robustness check, not an optimizer. Run: python backtest.py
 # --delta-sweep --ticker SPY
+# v26: --delta-compare --all runs the same sweep per ticker across the
+# watchlist and compares where the default ranks on each ticker (ranks and
+# gaps only — absolute P&L is never compared across tickers).
 delta_sweep:
   deltas: [-0.20, -0.25, -0.30, -0.35, -0.40]
 

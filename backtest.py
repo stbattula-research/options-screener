@@ -43,6 +43,11 @@ Usage:
     ranked by model total P&L with the config default flagged, avg
     return on risk and assigned count next to P&L (a deeper delta
     collects more premium on more capital at risk).
+    --delta-compare runs the v26 multi-ticker delta-target comparison:
+    the same v25 sweep per ticker across the watchlist, comparing
+    where the config default ranks on each ticker and how much the
+    best delta beats it by (descriptive only — ranks and gaps are
+    compared, never absolute P&L across tickers).
 """
 
 import argparse
@@ -60,6 +65,7 @@ from options_screener.backtest import (DEFAULT_DELTA_GRID,
                                        DEFAULT_STRUCTURE_COMPARE,
                                        DEFAULT_SWEEP_GRID,
                                        build_backtest_payload,
+                                       build_delta_compare_payload,
                                        build_delta_sweep_payload,
                                        build_earnings_payload,
                                        build_regime_compare_payload,
@@ -72,6 +78,7 @@ from options_screener.backtest import (DEFAULT_DELTA_GRID,
                                        build_structure_compare_payload,
                                        build_sweep_payload,
                                        build_width_payload,
+                                       compare_delta_sweeps,
                                        compare_regime_filter,
                                        compare_regime_splits,
                                        compare_structures,
@@ -79,6 +86,7 @@ from options_screener.backtest import (DEFAULT_DELTA_GRID,
                                        rank_delta_sweep, rank_sweep,
                                        parse_regime_windows,
                                        render_backtest_markdown,
+                                       render_delta_compare_markdown,
                                        render_delta_sweep_markdown,
                                        render_earnings_markdown,
                                        render_regime_compare_markdown,
@@ -159,7 +167,8 @@ def backtest_ticker(ticker, cfg, years, sweep=False, regimes=False,
                     spreads=False, spread_widths=False,
                     earnings_calendar=None, dividend_calendar=None,
                     regime_filter=False, offset_years=0,
-                    structure_compare=False, delta_sweep=False):
+                    structure_compare=False, delta_sweep=False,
+                    delta_compare=False):
     if structure_compare:
         closes = get_closes(ticker, period=f"{years}y")
         sc = cfg.get("structure_compare") or DEFAULT_STRUCTURE_COMPARE
@@ -222,7 +231,7 @@ def backtest_ticker(ticker, cfg, years, sweep=False, regimes=False,
                 "filtered": filt,
                 "calendar_dates": len(earnings_calendar.get(ticker, []))}
     closes = get_closes(ticker, period=f"{years}y")
-    if delta_sweep:
+    if delta_sweep or delta_compare:
         grid = cfg.get("delta_sweep") or DEFAULT_DELTA_GRID
         results = sweep_deltas(closes, cfg, grid["deltas"])
         return rank_delta_sweep(results, default_delta_key(cfg))
@@ -275,6 +284,12 @@ def main() -> int:
                     help="run the delta-target sensitivity sweep instead of "
                          "the plain backtest (grid from delta_sweep: in "
                          "config; v25)")
+    ap.add_argument("--delta-compare", action="store_true",
+                    help="run the v25 delta-target sweep per ticker across "
+                         "the watchlist and compare where the config "
+                         "default ranks on each ticker (v26; descriptive "
+                         "only — ranks and gaps are compared, never "
+                         "absolute P&L across tickers)")
     ap.add_argument("--regimes", action="store_true",
                     help="split the plain backtest into low/high entry-IV "
                          "regimes at each ticker's median entry IV "
@@ -425,7 +440,8 @@ def main() -> int:
                                   regime_filter=args.regime_filter,
                                   offset_years=args.offset_years,
                                   structure_compare=args.structure_compare,
-                                  delta_sweep=args.delta_sweep)
+                                  delta_sweep=args.delta_sweep,
+                                  delta_compare=args.delta_compare)
             results[ticker] = res
             if args.structure_compare:
                 c, s = res["csp"]["summary"], res["spread"]["summary"]
@@ -516,6 +532,15 @@ def main() -> int:
                       f"${best['summary']['total_pnl']:+,.2f}; default ranks "
                       f"#{default['rank']}/{len(res)} "
                       f"(${default['summary']['total_pnl']:+,.2f})")
+            elif args.delta_compare:
+                row = compare_delta_sweeps({ticker: res})["rows"][0]
+                gap = (f"${row['pnl_gap']:+,.2f}" if row["pnl_gap"] is not None
+                       else "no gap")
+                print(f"[{ticker}] best {row['best_key']} "
+                      f"${row['best_total_pnl']:+,.2f}; default ranks "
+                      f"#{row['default_rank']}/{row['deltas_ranked']} "
+                      f"(${row['default_total_pnl']:+,.2f}), P&L gap {gap}"
+                      + (" (thin)" if row["thin"] else ""))
             elif args.delta_sweep:
                 best = res[0]
                 default = next(r for r in res if r["is_default"])
@@ -635,6 +660,12 @@ def main() -> int:
         payload = build_sweep_payload(results, cfg, grid)
         md_path, json_path = write_reports(payload, args.out_dir, "backtest-sweep",
                                            render_sweep_markdown)
+    elif args.delta_compare:
+        grid = cfg.get("delta_sweep") or DEFAULT_DELTA_GRID
+        payload = build_delta_compare_payload(results, cfg, grid["deltas"])
+        md_path, json_path = write_reports(payload, args.out_dir,
+                                           "backtest-delta-compare",
+                                           render_delta_compare_markdown)
     elif args.delta_sweep:
         grid = cfg.get("delta_sweep") or DEFAULT_DELTA_GRID
         payload = build_delta_sweep_payload(results, cfg, grid["deltas"])
