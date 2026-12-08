@@ -3162,10 +3162,48 @@ def compare_delta_sweeps(sweeps):
     return {"rows": rows, "summary": summary}
 
 
-def build_delta_compare_payload(sweeps, cfg, deltas):
-    """sweeps: {ticker: ranked rows} -> JSON-serializable report payload."""
+# ---------------------------------------------------------------------------
+# v27: delta-comparison re-test on an earlier window.
+#
+# v26 found a consistent pattern on the recent window — the default
+# ranks #1 on 1 of 15 tickers (median rank #3.0) and the deepest delta
+# is best on 11 of 15 — but one period's reading is not a rule, and
+# v26 ended by asking for exactly this re-test. v27 is the v17 move
+# applied to the v26 comparison: the same grid, same rule, on the
+# years-long window ending offset_years calendar years ago (slice_window
+# from data.py, the same calendar-span carving v17 uses). The payload
+# records the window and the re-test assumption replaces the
+# "re-test before trusting" line, since this run IS that re-test. The
+# comparison is still descriptive only: compare this run's summary
+# against v26's before trusting either — one period agreeing is still
+# not a rule, and the live -0.30 target is unchanged.
+# ---------------------------------------------------------------------------
+
+def build_delta_compare_payload(sweeps, cfg, deltas, window=None):
+    """sweeps: {ticker: ranked rows} -> JSON-serializable report payload.
+
+    `window` is the optional {"start", "end", "years", "offset_years"}
+    dict of a v27 re-test window; when present the payload records it
+    and the re-test assumption replaces the "re-test before trusting"
+    line, since this run IS that re-test.
+    """
     compared = compare_delta_sweeps(sweeps)
-    return {
+    retest_note = (
+        "Re-test the comparison on a different window before trusting "
+        "any pattern here — the v26 pattern (default mediocre "
+        "everywhere, the deepest delta best most often) is one "
+        "period's reading, not a rule."
+    )
+    if window is not None:
+        retest_note = (
+            f"This run IS that re-test: the same grid, same rule, on "
+            f"the {window['years']}-year window {window['start']} to "
+            f"{window['end']}, ending {window['offset_years']} year(s) "
+            "ago. Compare its summary against the v26 comparison on "
+            "the recent window before trusting either — one period "
+            "agreeing is still not a rule."
+        )
+    payload = {
         "mode": "Multi-ticker delta-target comparison",
         "deltas": deltas,
         "strategy": "cash-secured puts, "
@@ -3184,7 +3222,7 @@ def build_delta_compare_payload(sweeps, cfg, deltas):
             "Rankings are by model total P&L per contract and are not "
             "expected returns; use them to check robustness (default "
             "near the top on most tickers, no single delta winning "
-            "everywhere), not to pick a 'winner'.",
+            "everywhere), not to pick a 'winner'. " + retest_note,
             "The model prices every strike at the SAME flat IV proxy. "
             "Real downside skew raises far-OTM put IV, so the flat "
             "model understates shallow-delta premiums relative to deep "
@@ -3201,6 +3239,9 @@ def build_delta_compare_payload(sweeps, cfg, deltas):
         "rows": compared["rows"],
         "summary": compared["summary"],
     }
+    if window is not None:
+        payload["window"] = window
+    return payload
 
 
 def render_delta_compare_markdown(payload):
@@ -3222,6 +3263,14 @@ def render_delta_compare_markdown(payload):
              f"**Deltas swept:** "
              + ", ".join(f"{d:.2f}" for d in payload["deltas"]) + ".",
              ""]
+    if payload.get("window"):
+        w = payload["window"]
+        lines.append(f"**Window:** {w['start']} to {w['end']} — a "
+                     f"{w['years']}-year window ending "
+                     f"{w['offset_years']} year(s) ago. Same grid, same "
+                     "rule as the v26 comparison on the recent window: "
+                     "this is the re-test, not a new rule.")
+        lines.append("")
     s = payload["summary"]
     lines.append("## Cross-ticker summary")
     lines.append("")

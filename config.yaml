@@ -119,6 +119,9 @@ backtest_sweep:
 # v26: --delta-compare --all runs the same sweep per ticker across the
 # watchlist and compares where the default ranks on each ticker (ranks and
 # gaps only — absolute P&L is never compared across tickers).
+# v27: --delta-compare --all --offset-years 2 re-runs the same comparison
+# on the 2-year window ending 2 years ago — the re-test v26 asked for
+# (same grid, same rule, different period).
 delta_sweep:
   deltas: [-0.20, -0.25, -0.30, -0.35, -0.40]
 

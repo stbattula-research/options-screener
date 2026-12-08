@@ -656,6 +656,22 @@ to move the live target. If no single delta wins most tickers, the
 sweep is measuring ticker noise, not a better strike rule — that is
 itself the finding.
 
+## Delta-comparison re-test on an earlier window (v27)
+
+v26 found a consistent pattern on the recent window — the default
+ranks #1 on 1 of 15 tickers (median rank #3.0) and the deepest delta
+(−0.40) is best on 11 of 15 — but one period's reading is not a rule,
+and v26 ended by asking for exactly this re-test. `python backtest.py
+--delta-compare --all --years 2 --offset-years 2` re-runs the same
+comparison on the 2-year window ending 2 years ago (the same
+calendar-span carving v17 uses for the regime filter, via
+`slice_window`): same grid, same rule, different period. The report
+records the window and swaps the "re-test before trusting" line for
+"this run IS that re-test" — compare its summary against v26's before
+trusting either. The comparison is still descriptive only: it never
+changes the live −0.30 target, and any change is the owner's call,
+not a cron decision.
+
 ## Roadmap
 
 - v2: ✅ bull-put-spread signals (shipped 2026-10-10); ✅ model-based
@@ -849,6 +865,13 @@ itself the finding.
   never absolute P&L across tickers; thin rows (<10 default trades) never
   count toward the summary. Descriptive only — it never changes the live
   −0.30 target.)
+- v27: ✅ delta-comparison re-test on an earlier window (shipped 2026-12-08:
+  `python backtest.py --delta-compare --all --years 2 --offset-years 2`
+  re-runs the same v26 comparison on the 2-year window ending 2 years ago —
+  the re-test v26 asked for, same grid, same rule, different period. The
+  report records the window; compare its summary against v26's before
+  trusting either. Descriptive only — it never changes the live −0.30
+  target.)
 - v6: ✅ IV-regime split (shipped 2026-10-24: `python backtest.py --regimes`
   splits each ticker's backtest trades into low/high entry-IV regimes at that
   ticker's median entry IV and reports win rate, P&L, and drawdown per regime

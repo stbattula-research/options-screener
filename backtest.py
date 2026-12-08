@@ -48,6 +48,9 @@ Usage:
     where the config default ranks on each ticker and how much the
     best delta beats it by (descriptive only — ranks and gaps are
     compared, never absolute P&L across tickers).
+    --offset-years N (with --delta-compare) re-runs that same
+    comparison on an earlier window: the N-year window ending N calendar
+    years ago (v27 re-test of the v26 pattern on a different period).
 """
 
 import argparse
@@ -161,6 +164,25 @@ def backtest_ticker_multiwindow(ticker, cfg, years, offsets):
                          "years": years, "offset_years": off}
         out[off] = res
     return out, errors
+
+
+def backtest_delta_compare_window(ticker, cfg, years, offset_years):
+    """Run the v25 delta sweep on an earlier window for one ticker.
+
+    The v27 re-test of the v26 comparison: fetches the `years`-long
+    window ending `offset_years` calendar years ago (get_closes_window,
+    the same calendar-span carving v17 uses for the regime filter) and
+    runs the same sweep on it. Returns (ranked_rows, window_dict). The
+    window is the same calendar span for every ticker, so the caller
+    keeps the first one for the report.
+    """
+    closes, w_start, w_end = get_closes_window(ticker, years, offset_years)
+    grid = cfg.get("delta_sweep") or DEFAULT_DELTA_GRID
+    results = sweep_deltas(closes, cfg, grid["deltas"])
+    ranked = rank_delta_sweep(results, default_delta_key(cfg))
+    window = {"start": w_start.isoformat(), "end": w_end.isoformat(),
+              "years": years, "offset_years": offset_years}
+    return ranked, window
 
 
 def backtest_ticker(ticker, cfg, years, sweep=False, regimes=False,
@@ -320,11 +342,12 @@ def main() -> int:
                          "filtered P&L side by side over the same warmup "
                          "start, with skipped counts and trade share.")
     ap.add_argument("--offset-years", type=int, default=0,
-                    help="with --regime-filter only: re-test the filter on "
-                         "an earlier window — the --years-long window "
-                         "ending this many calendar years ago (v17: the "
-                         "re-test v16 asked for, same rule and lookback, "
-                         "different period). Must be >= 0.")
+                    help="with --regime-filter or --delta-compare: re-test "
+                         "on an earlier window — the --years-long window "
+                         "ending this many calendar years ago (v17 for the "
+                         "regime filter, v27 for the delta comparison: the "
+                         "re-test v26 asked for, same rule, different "
+                         "period). Must be >= 0.")
     ap.add_argument("--regime-windows", default=None, metavar="0,2,4",
                     help="with --regime-filter only: run the filter on "
                          "several non-overlapping windows at once — "
@@ -369,8 +392,10 @@ def main() -> int:
         ap.error("--dividend-calendar and --earnings-calendar cannot be "
                  "combined; run one comparison at a time")
 
-    if args.offset_years and not args.regime_filter:
-        ap.error("--offset-years only applies with --regime-filter")
+    if args.offset_years and not (args.regime_filter
+                                 or args.delta_compare):
+        ap.error("--offset-years only applies with --regime-filter or "
+                 "--delta-compare")
     if args.offset_years < 0:
         ap.error("--offset-years must be >= 0")
     if args.regime_windows is not None and not args.regime_filter:
@@ -406,7 +431,7 @@ def main() -> int:
         from options_screener.backtest import load_dividend_calendar
         dividend_calendar = load_dividend_calendar(args.dividend_calendar)
 
-    results, errors = {}, []
+    results, errors, windows = {}, [], {}
     for ticker in tickers:
         try:
             if multiwindow:
@@ -430,6 +455,21 @@ def main() -> int:
                           f"${f['total_pnl']:+,.2f} "
                           f"({len(r['filtered']['skipped'])} skipped, "
                           f"lookback {r['filtered']['lookback_days']}d)")
+                continue
+            if args.delta_compare and args.offset_years:
+                res, window = backtest_delta_compare_window(
+                    ticker, cfg, args.years, args.offset_years)
+                results[ticker] = res
+                windows[ticker] = window
+                row = compare_delta_sweeps({ticker: res})["rows"][0]
+                gap = (f"${row['pnl_gap']:+,.2f}"
+                       if row["pnl_gap"] is not None else "no gap")
+                print(f"[{ticker}] window {window['start']} to "
+                      f"{window['end']}: best {row['best_key']} "
+                      f"${row['best_total_pnl']:+,.2f}; default ranks "
+                      f"#{row['default_rank']}/{row['deltas_ranked']} "
+                      f"(${row['default_total_pnl']:+,.2f}), P&L gap {gap}"
+                      + (" (thin)" if row["thin"] else ""))
                 continue
             res = backtest_ticker(ticker, cfg, args.years, sweep=args.sweep,
                                   regimes=args.regimes or args.regime_compare,
@@ -662,7 +702,12 @@ def main() -> int:
                                            render_sweep_markdown)
     elif args.delta_compare:
         grid = cfg.get("delta_sweep") or DEFAULT_DELTA_GRID
-        payload = build_delta_compare_payload(results, cfg, grid["deltas"])
+        # every ticker shares the same window (same trading calendar),
+        # so take the first recorded one; a run with no window ran on
+        # the recent period, which the payload renders as before
+        window = next(iter(windows.values()), None) if windows else None
+        payload = build_delta_compare_payload(results, cfg, grid["deltas"],
+                                              window=window)
         md_path, json_path = write_reports(payload, args.out_dir,
                                            "backtest-delta-compare",
                                            render_delta_compare_markdown)
