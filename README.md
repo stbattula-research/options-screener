@@ -672,6 +672,23 @@ trusting either. The comparison is still descriptive only: it never
 changes the live −0.30 target, and any change is the owner's call,
 not a cron decision.
 
+## Delta comparison across windows (v28)
+
+v26 and v27 agreed in shape — median default rank #3.0 on both
+windows, the deepest delta best most often on both — but two agreeing
+windows are still two anecdotes. `python backtest.py --delta-compare
+--delta-windows 0,2,4 --all --years 2` runs the same comparison on
+the recent window plus the windows ending 2 and 4 years ago in one
+command (one fetch per ticker, windows sliced from the same series)
+and aggregates per ticker: median default rank and gaps across
+readable windows, how often the default was first or top-2, and which
+delta was best in each window — the third window v26/v27 left open,
+counted rather than eyeballed, the same move v18 made for the regime
+filter. Thin cells print but never count. Space the offsets at least
+`--years` apart or the windows overlap and are not independent
+periods. Several windows agreeing is still not a rule, and the mode
+never changes the live −0.30 target.
+
 ## Roadmap
 
 - v2: ✅ bull-put-spread signals (shipped 2026-10-10); ✅ model-based
@@ -872,6 +889,16 @@ not a cron decision.
   report records the window; compare its summary against v26's before
   trusting either. Descriptive only — it never changes the live −0.30
   target.)
+- v28: ✅ delta comparison across windows (shipped 2026-12-10:
+  `python backtest.py --delta-compare --delta-windows 0,2,4 --all
+  --years 2` runs the v26 comparison on the recent window plus the
+  windows ending 2 and 4 years ago in one command — one fetch per
+  ticker, windows sliced from the same series — and aggregates per
+  ticker: median default rank/gaps across readable windows, default
+  first/top-2 counts, best-delta tally per window. The third window
+  v26/v27 left open, counted rather than eyeballed (the v18 move).
+  Thin cells never count; offsets spaced closer than --years overlap.
+  Descriptive only — it never changes the live −0.30 target.)
 - v6: ✅ IV-regime split (shipped 2026-10-24: `python backtest.py --regimes`
   splits each ticker's backtest trades into low/high entry-IV regimes at that
   ticker's median entry IV and reports win rate, P&L, and drawdown per regime

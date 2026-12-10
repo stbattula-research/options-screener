@@ -51,6 +51,11 @@ Usage:
     --offset-years N (with --delta-compare) re-runs that same
     comparison on an earlier window: the N-year window ending N calendar
     years ago (v27 re-test of the v26 pattern on a different period).
+    --delta-windows 0,2,4 (with --delta-compare only) runs the
+    comparison on several windows at once and aggregates per ticker
+    (v28: the third window v26/v27 left open, counted rather than
+    eyeballed). One fetch per ticker; windows sliced from one series.
+    Space offsets at least --years apart or the windows overlap.
 """
 
 import argparse
@@ -68,6 +73,7 @@ from options_screener.backtest import (DEFAULT_DELTA_GRID,
                                        DEFAULT_STRUCTURE_COMPARE,
                                        DEFAULT_SWEEP_GRID,
                                        build_backtest_payload,
+                                       build_delta_compare_multiwindow_payload,
                                        build_delta_compare_payload,
                                        build_delta_sweep_payload,
                                        build_earnings_payload,
@@ -87,9 +93,11 @@ from options_screener.backtest import (DEFAULT_DELTA_GRID,
                                        compare_structures,
                                        default_delta_key, default_sweep_key,
                                        rank_delta_sweep, rank_sweep,
+                                       parse_delta_windows,
                                        parse_regime_windows,
                                        render_backtest_markdown,
                                        render_delta_compare_markdown,
+                                       render_delta_compare_multiwindow_markdown,
                                        render_delta_sweep_markdown,
                                        render_earnings_markdown,
                                        render_regime_compare_markdown,
@@ -183,6 +191,37 @@ def backtest_delta_compare_window(ticker, cfg, years, offset_years):
     window = {"start": w_start.isoformat(), "end": w_end.isoformat(),
               "years": years, "offset_years": offset_years}
     return ranked, window
+
+
+def backtest_delta_compare_multiwindow(ticker, cfg, years, offsets):
+    """Run the v25 delta sweep in several windows at once (v28).
+
+    Fetches the ticker once over years + max(offsets) years and slices
+    each window out of the same series (slice_window), mirroring
+    backtest_ticker_multiwindow. Returns ({offset: {"ranked", "window"}},
+    [errors]): a window that fails its floor check is skipped for that
+    ticker (error recorded) instead of killing the other windows; a
+    failed fetch raises DataError and kills the ticker.
+    """
+    closes, dates = get_closes_with_dates(
+        ticker, period=f"{years + max(offsets)}y")
+    grid = cfg.get("delta_sweep") or DEFAULT_DELTA_GRID
+    out, errors = {}, []
+    for off in offsets:
+        try:
+            window_closes, w_start, w_end = slice_window(
+                closes, dates, years, off, date.today())
+        except DataError as exc:
+            errors.append(str(exc))
+            continue
+        ranked = rank_delta_sweep(
+            sweep_deltas(window_closes, cfg, grid["deltas"]),
+            default_delta_key(cfg))
+        out[off] = {"ranked": ranked,
+                    "window": {"start": w_start.isoformat(),
+                               "end": w_end.isoformat(),
+                               "years": years, "offset_years": off}}
+    return out, errors
 
 
 def backtest_ticker(ticker, cfg, years, sweep=False, regimes=False,
@@ -356,6 +395,15 @@ def main() -> int:
                          "window plus the windows ending 2 and 4 years "
                          "ago, aggregated per ticker). Cannot be combined "
                          "with --offset-years.")
+    ap.add_argument("--delta-windows", default=None, metavar="0,2,4",
+                    help="with --delta-compare only: run the comparison "
+                         "on several windows at once — comma-separated "
+                         "offsets in years, at least two, e.g. 0,2,4 "
+                         "(v28: the recent window plus the windows "
+                         "ending 2 and 4 years ago, aggregated per "
+                         "ticker). Space offsets at least --years apart "
+                         "or the windows overlap. Cannot be combined "
+                         "with --offset-years.")
     ap.add_argument("--structure-compare", action="store_true",
                     help="run the v20 head-to-head: the v1 CSP and the v2 "
                          "bull-put spread over the SAME entry-attempt "
@@ -410,6 +458,21 @@ def main() -> int:
         except ValueError as exc:
             ap.error(str(exc))
     multiwindow = args.regime_filter and offsets is not None
+    if args.delta_windows is not None and not args.delta_compare:
+        ap.error("--delta-windows only applies with --delta-compare")
+    if args.delta_windows is not None and args.offset_years:
+        ap.error("--delta-windows and --offset-years cannot be combined; "
+                 "use --delta-windows for several windows at once")
+    if args.delta_windows is not None and args.regime_windows is not None:
+        ap.error("--delta-windows and --regime-windows cannot be "
+                 "combined; run one comparison at a time")
+    delta_offsets = None
+    if args.delta_windows is not None:
+        try:
+            delta_offsets = parse_delta_windows(args.delta_windows)
+        except ValueError as exc:
+            ap.error(str(exc))
+    delta_multiwindow = args.delta_compare and delta_offsets is not None
 
     with open(args.config) as f:
         cfg = yaml.safe_load(f)
@@ -455,6 +518,29 @@ def main() -> int:
                           f"${f['total_pnl']:+,.2f} "
                           f"({len(r['filtered']['skipped'])} skipped, "
                           f"lookback {r['filtered']['lookback_days']}d)")
+                continue
+            if delta_multiwindow:
+                res, werrs = backtest_delta_compare_multiwindow(
+                    ticker, cfg, args.years, delta_offsets)
+                errors.extend(werrs)
+                results[ticker] = res
+                for off in delta_offsets:
+                    r = res.get(off)
+                    if r is None:
+                        print(f"[{ticker}] window -{off}y: no data",
+                              file=sys.stderr)
+                        continue
+                    row = compare_delta_sweeps(
+                        {ticker: r["ranked"]})["rows"][0]
+                    gap = (f"${row['pnl_gap']:+,.2f}"
+                           if row["pnl_gap"] is not None else "no gap")
+                    print(f"[{ticker}] window -{off}y "
+                          f"({r['window']['start']} to "
+                          f"{r['window']['end']}): best "
+                          f"{row['best_key']}; default ranks "
+                          f"#{row['default_rank']}/"
+                          f"{row['deltas_ranked']}, P&L gap {gap}"
+                          + (" (thin)" if row["thin"] else ""))
                 continue
             if args.delta_compare and args.offset_years:
                 res, window = backtest_delta_compare_window(
@@ -700,6 +786,23 @@ def main() -> int:
         payload = build_sweep_payload(results, cfg, grid)
         md_path, json_path = write_reports(payload, args.out_dir, "backtest-sweep",
                                            render_sweep_markdown)
+    elif delta_multiwindow:
+        grid = cfg.get("delta_sweep") or DEFAULT_DELTA_GRID
+        windowed = {}
+        for off in delta_offsets:
+            per = {t: results[t][off]["ranked"] for t in results
+                   if off in results[t]}
+            compared = compare_delta_sweeps(per)
+            window = next((results[t][off]["window"] for t in results
+                           if off in results[t]), None)
+            windowed[off] = {"rows": compared["rows"],
+                             "summary": compared["summary"],
+                             "window": window}
+        payload = build_delta_compare_multiwindow_payload(
+            windowed, cfg, grid["deltas"])
+        md_path, json_path = write_reports(
+            payload, args.out_dir, "backtest-delta-compare-multiwindow",
+            render_delta_compare_multiwindow_markdown)
     elif args.delta_compare:
         grid = cfg.get("delta_sweep") or DEFAULT_DELTA_GRID
         # every ticker shares the same window (same trading calendar),

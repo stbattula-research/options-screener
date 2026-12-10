@@ -122,6 +122,10 @@ backtest_sweep:
 # v27: --delta-compare --all --offset-years 2 re-runs the same comparison
 # on the 2-year window ending 2 years ago — the re-test v26 asked for
 # (same grid, same rule, different period).
+# v28: --delta-compare --delta-windows 0,2,4 --all --years 2 runs the
+# comparison on three windows at once and aggregates per ticker (median
+# default rank/gaps, first/top-2 counts, best tally); space offsets at
+# least --years apart or the windows overlap.
 delta_sweep:
   deltas: [-0.20, -0.25, -0.30, -0.35, -0.40]
 

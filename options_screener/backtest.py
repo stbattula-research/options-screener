@@ -3356,3 +3356,343 @@ def render_delta_compare_markdown(payload):
                  "risking capital._")
     lines.append("")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# v28: delta comparison across several windows at once.
+#
+# v26 read the pattern on the recent window and v27 re-tested it once,
+# two years earlier — and the two agreed in shape (median default rank
+# #3.0 both times, deepest delta best most often both times). Two
+# agreeing windows are still two anecdotes: v18's lesson from the
+# regime filter was that a third window turns eyeballing two reports
+# into a count. This mode runs the v26 comparison on several windows
+# in one command (one fetch per ticker, windows sliced from the same
+# series) and aggregates per ticker: median default rank and gaps
+# across readable windows, how often the default was first / top-2,
+# and which delta was best in each window.
+#
+# Honest limits, carried in the payload and the report: windows are
+# calendar spans sliced from one series, so offsets closer together
+# than --years overlap and are not independent periods — space them
+# at least --years apart (0,2,4 with --years 2). Each window's IV
+# proxy warms up from within-window closes only. Thin cells print but
+# never count. Three windows agreeing is still not a rule, and the
+# live -0.30 target is unchanged.
+# ---------------------------------------------------------------------------
+
+def parse_delta_windows(value):
+    """Parse a "--delta-windows 0,2,4" value into a sorted offset list.
+
+    Same contract as parse_regime_windows: raises ValueError on an
+    empty value, a non-integer, a negative offset, a duplicate, or
+    fewer than two offsets — one window is what --offset-years does.
+    """
+    if value is None or not str(value).strip():
+        raise ValueError(
+            "delta windows must list at least two offsets, e.g. '0,2,4'")
+    try:
+        offsets = [int(part) for part in str(value).split(",")]
+    except ValueError:
+        raise ValueError(
+            f"delta windows must be comma-separated years, got {value!r}")
+    if any(off < 0 for off in offsets):
+        raise ValueError("delta window offsets must be >= 0")
+    if len(set(offsets)) != len(offsets):
+        raise ValueError("delta window offsets must be unique")
+    if len(offsets) < 2:
+        raise ValueError(
+            "at least two windows are needed; one window is --offset-years")
+    return sorted(offsets)
+
+
+def compare_delta_compare_windows(windowed):
+    """Aggregate per-window delta comparisons across windows.
+
+    `windowed`: {offset_years: {"rows": compare_delta_sweeps rows,
+    "summary": compare_delta_sweeps summary, "window": {...} or None}}.
+    Returns {"windows": [...], "rows": [...], "summary": {...}}.
+
+    A per-ticker row carries the default rank, best key and gaps for
+    each window (None when absent), plus medians across its READABLE
+    windows only — thin cells are printed but never counted, the same
+    rule the single-window summary uses. `default_first_windows` /
+    `default_top_two_windows` count readable windows; `best_tally`
+    counts best keys across readable windows. The verdict is "default
+    first in every readable window", "default never top-2", "mixed",
+    or "thin everywhere". Rows rank by median default rank, best
+    (lowest) first, None last, then median P&L gap ascending — the
+    tickers where the default held up best across periods first.
+    """
+    offsets = sorted(windowed)
+    by_ticker = {}
+    for off in offsets:
+        for row in windowed[off]["rows"]:
+            by_ticker.setdefault(row["ticker"], {})[off] = row
+    rows = []
+    for ticker, per_off in by_ticker.items():
+        cells = {}
+        for off in offsets:
+            row = per_off.get(off)
+            if row is None:
+                cells[off] = None
+            else:
+                cells[off] = {
+                    "default_rank": row["default_rank"],
+                    "deltas_ranked": row["deltas_ranked"],
+                    "best_key": row["best_key"],
+                    "pnl_gap": row["pnl_gap"],
+                    "ror_gap": row["ror_gap"],
+                    "assigned_gap": row["assigned_gap"],
+                    "thin": row["thin"],
+                }
+        readable = [cells[off] for off in offsets
+                    if cells[off] is not None and not cells[off]["thin"]]
+        best_tally = {}
+        for cell in readable:
+            if cell["best_key"] is not None:
+                best_tally[cell["best_key"]] = \
+                    best_tally.get(cell["best_key"], 0) + 1
+        first = sum(1 for c in readable if c["default_rank"] == 1)
+        top_two = sum(1 for c in readable
+                      if c["default_rank"] is not None
+                      and c["default_rank"] <= 2)
+        if not readable:
+            verdict = "thin everywhere"
+        elif first == len(readable):
+            verdict = "default first in every readable window"
+        elif top_two == 0:
+            verdict = "default never top-2"
+        else:
+            verdict = "mixed"
+        rows.append({
+            "ticker": ticker,
+            "per_window": cells,
+            "readable_windows": len(readable),
+            "median_default_rank": _median(
+                [c["default_rank"] for c in readable
+                 if c["default_rank"] is not None]),
+            "median_pnl_gap": _median(
+                [c["pnl_gap"] for c in readable
+                 if c["pnl_gap"] is not None]),
+            "median_ror_gap": _median(
+                [c["ror_gap"] for c in readable
+                 if c["ror_gap"] is not None]),
+            "median_assigned_gap": _median(
+                [c["assigned_gap"] for c in readable
+                 if c["assigned_gap"] is not None]),
+            "default_first_windows": first,
+            "default_top_two_windows": top_two,
+            "best_tally": best_tally,
+            "verdict": verdict,
+        })
+    rows.sort(key=lambda r: (r["median_default_rank"] is None,
+                             r["median_default_rank"] or 0,
+                             r["median_pnl_gap"] is None,
+                             r["median_pnl_gap"] or 0))
+    readable_rows = [r for r in rows if r["readable_windows"]]
+    overall_tally = {}
+    for r in readable_rows:
+        for key, n in r["best_tally"].items():
+            overall_tally[key] = overall_tally.get(key, 0) + n
+    most_common_best = None
+    if overall_tally:
+        most_common_best = max(overall_tally.items(),
+                               key=lambda kv: kv[1])[0]
+    windows = [{"offset_years": off,
+                "window": windowed[off].get("window"),
+                "summary": windowed[off]["summary"]}
+               for off in offsets]
+    summary = {
+        "tickers_compared": len(rows),
+        "readable_tickers": len(readable_rows),
+        "windows_compared": len(offsets),
+        "readable_cells": sum(r["readable_windows"] for r in rows),
+        "default_first_everywhere": sum(
+            1 for r in readable_rows
+            if r["verdict"] == "default first in every readable window"),
+        "default_never_top_two": sum(
+            1 for r in readable_rows
+            if r["verdict"] == "default never top-2"),
+        "mixed": sum(1 for r in readable_rows if r["verdict"] == "mixed"),
+        "median_of_median_default_ranks": _median(
+            [r["median_default_rank"] for r in readable_rows
+             if r["median_default_rank"] is not None]),
+        "median_of_median_pnl_gaps": _median(
+            [r["median_pnl_gap"] for r in readable_rows
+             if r["median_pnl_gap"] is not None]),
+        "median_of_median_ror_gaps": _median(
+            [r["median_ror_gap"] for r in readable_rows
+             if r["median_ror_gap"] is not None]),
+        "most_common_best": most_common_best,
+        "best_tally": overall_tally,
+    }
+    return {"windows": windows, "rows": rows, "summary": summary}
+
+
+def build_delta_compare_multiwindow_payload(windowed, cfg, deltas):
+    """windowed: {offset: {"rows", "summary", "window"}} -> payload."""
+    compared = compare_delta_compare_windows(windowed)
+    # per_window keys are ints; JSON object keys must be strings, and
+    # the renderer reads them back as strings too — normalize once.
+    for row in compared["rows"]:
+        row["per_window"] = {str(off): cell
+                             for off, cell in row["per_window"].items()}
+    return {
+        "mode": "Multi-ticker delta-target comparison across windows",
+        "deltas": deltas,
+        "strategy": "cash-secured puts, "
+                    f"{cfg['backtest'].get('entry_dte') or 'mid-band'} DTE",
+        "assumptions": ASSUMPTIONS + [
+            "Each window runs the v26 comparison unchanged (same grid, "
+            "same rule); only within-ticker ranks and gaps are compared "
+            "— across tickers and across windows. Absolute P&L is "
+            "never pooled.",
+            "Windows are calendar spans sliced from one fetched series "
+            "per ticker. Offsets closer together than --years overlap "
+            "and are not independent periods — space them at least "
+            "--years apart (0,2,4 with --years 2). Each window's IV "
+            "proxy warms up from within-window closes only.",
+            "Per-ticker medians and counts use READABLE windows only "
+            f"(default ran at least {MIN_REGIME_TRADES} trades); thin "
+            "cells print but never count, the same rule the "
+            "single-window summary uses.",
+            "The model prices every strike at the SAME flat IV proxy; "
+            "real downside skew understates shallow-delta premiums "
+            "relative to deep ones (v7), so the shallow end of each "
+            "sweep is the most model-sensitive in every window.",
+            "Several windows agreeing is still not a rule — it is "
+            "several forward tests of one convention. This mode never "
+            "changes the live -0.30 target; any change is the owner's "
+            "call, not a cron decision.",
+        ],
+        "windows": compared["windows"],
+        "rows": compared["rows"],
+        "summary": compared["summary"],
+    }
+
+
+def render_delta_compare_multiwindow_markdown(payload):
+    """Human-readable delta comparison across windows."""
+    offsets = [w["offset_years"] for w in payload["windows"]]
+    lines = ["# Options Screener — Delta-Target Comparison Across "
+             "Windows (research only)",
+             "",
+             "> **Model-based simulation.** Premiums are priced with "
+             "Black-Scholes against an IV proxy (trailing realized vol "
+             "x 1.15) — this is NOT historical option-chain data. v26 "
+             "read the delta pattern on the recent window and v27 "
+             "re-tested it once, two years earlier; this report runs "
+             "the same comparison on several windows at once and "
+             "counts the pattern per ticker instead of eyeballing "
+             "separate reports.",
+             "",
+             f"**Strategy:** {payload['strategy']}",
+             "**Deltas swept:** "
+             + ", ".join(f"{d:.2f}" for d in payload["deltas"]) + ".",
+             ""]
+    for w in payload["windows"]:
+        label = ("recent" if w["offset_years"] == 0
+                 else f"{w['offset_years']}y ago")
+        span = (f"{w['window']['start']} to {w['window']['end']}"
+                if w.get("window") else "recent period")
+        s = w["summary"]
+        lines.append(f"- **Window {label}** ({span}): default ranks "
+                     f"#1 on {s['default_first']} of "
+                     f"{s['readable_tickers']} readable tickers, "
+                     f"median rank "
+                     + (f"#{s['median_default_rank']:.1f}"
+                        if s["median_default_rank"] is not None else "—")
+                     + f", most common best `{s['most_common_best']}`.")
+    lines.append("")
+    s = payload["summary"]
+    lines.append("## Across-window summary")
+    lines.append("")
+    lines.append(f"- {s['tickers_compared']} tickers compared across "
+                 f"{s['windows_compared']} windows "
+                 f"({s['readable_cells']} readable ticker-windows).")
+    if s["readable_tickers"]:
+        lines.append(f"- Default first in every readable window: "
+                     f"{s['default_first_everywhere']} tickers; never "
+                     f"top-2: {s['default_never_top_two']}; mixed: "
+                     f"{s['mixed']}.")
+        lines.append(f"- Median of per-ticker median default ranks: "
+                     f"#{s['median_of_median_default_ranks']:.1f}; "
+                     f"median of median P&L gaps: "
+                     f"${s['median_of_median_pnl_gaps']:+,.2f} per "
+                     f"contract; median of median RoR gaps: "
+                     f"{s['median_of_median_ror_gaps']:+.2%} per trade.")
+        if s["most_common_best"] is not None:
+            tally = s["best_tally"][s["most_common_best"]]
+            lines.append(f"- Most common best delta across readable "
+                         f"ticker-windows: `{s['most_common_best']}` "
+                         f"on {tally} of {s['readable_cells']} — it "
+                         "wins most often, not everywhere.")
+    else:
+        lines.append("- No ticker had a readable window; nothing to "
+                     "read here.")
+    lines.append("")
+    lines.append("## Per ticker")
+    lines.append("")
+    header = "| Ticker |" + "".join(
+        f" Rank {'recent' if off == 0 else f'-{off}y'} |"
+        for off in offsets)
+    header += " Median rank | Median P&L gap | Best tally | Verdict |"
+    lines.append(header)
+    lines.append("|--------|" + "----------|" * len(offsets)
+                 + "-------------|---------------|------------|---------|")
+    for row in payload["rows"]:
+        cells = []
+        for off in offsets:
+            cell = row["per_window"].get(str(off))
+            if cell is None:
+                cells.append(" — ")
+            elif cell["default_rank"] is None:
+                cells.append(" — ")
+            else:
+                mark = " ⚠" if cell["thin"] else ""
+                cells.append(f" #{cell['default_rank']}/"
+                             f"{cell['deltas_ranked']}{mark} ")
+        med_rank = (f"#{row['median_default_rank']:.1f}"
+                    if row["median_default_rank"] is not None else "—")
+        med_gap = (f"${row['median_pnl_gap']:+,.2f}"
+                   if row["median_pnl_gap"] is not None else "—")
+        tally = ", ".join(f"{k}×{n}" for k, n in
+                          sorted(row["best_tally"].items())) or "—"
+        lines.append(f"| {row['ticker']} |" + "|".join(cells)
+                     + f"| {med_rank} | {med_gap} | {tally} | "
+                     f"{row['verdict']} |")
+    lines.append("")
+    lines.append("⚠ = thin cell (default ran fewer than "
+                 f"{MIN_REGIME_TRADES} trades); printed, never counted "
+                 "in the medians or the summary.")
+    lines.append("")
+    lines.append("## How to read this")
+    lines.append("")
+    lines.append("- A default that is first or top-2 in every readable "
+                 "window on most tickers is a robust convention; a "
+                 "default that is never top-2 almost everywhere is a "
+                 "rule worth re-examining — as a robustness question, "
+                 "never as an instruction to move the live target.")
+    lines.append("- Read the median RoR gap next to the median P&L "
+                 "gap: a deeper delta winning on P&L in every window "
+                 "while the RoR gap stays near zero bought the extra "
+                 "premium with extra capital, in every period.")
+    lines.append("- If the best delta changes from window to window "
+                 "on the same ticker, the sweep is measuring period "
+                 "noise, not a better strike rule — that is itself "
+                 "the finding.")
+    lines.append("- Windows spaced closer than --years overlap; "
+                 "overlapping windows agreeing proves less than "
+                 "independent ones agreeing.")
+    lines.append("")
+    lines.append("## Assumptions & limitations")
+    lines.append("")
+    for a in payload["assumptions"]:
+        lines.append(f"- {a}")
+    lines.append("")
+    lines.append("_Educational research tool, not financial advice. "
+                 "Options involve substantial risk of loss; "
+                 "paper-trade before risking capital._")
+    lines.append("")
+    return "\n".join(lines)
