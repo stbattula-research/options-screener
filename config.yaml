@@ -238,3 +238,14 @@ paper:
                           # position+ex-date, informational only (an
                           # ex-date is a nudge, not a gap). Same send
                           # rules as exposure_alerts.
+
+# v29 transaction-cost sensitivity: re-prices the plain backtest's trades
+# giving up slippage_pcts of premium per side (sell below mid, buy back
+# above mid; expiry settlement pays no exit cost) plus a per-contract
+# commission per side, and solves the exact breakeven slippage. Compare
+# breakeven against half of liquidity.max_spread_pct (5% at the shipped
+# 10% gate) — roughly the worst fill the live gate allows. Descriptive
+# only; it changes no live gate. Run: python backtest.py --cost-sweep --all
+cost_sweep:
+  slippage_pcts: [0.0, 0.05, 0.10, 0.15, 0.20]
+  commission_per_contract: 0.65

@@ -56,6 +56,11 @@ Usage:
     (v28: the third window v26/v27 left open, counted rather than
     eyeballed). One fetch per ticker; windows sliced from one series.
     Space offsets at least --years apart or the windows overlap.
+    --cost-sweep runs the v29 transaction-cost sensitivity: the same
+    simulated trades re-priced under a grid of per-side slippage
+    (fraction of premium) plus commission, with the exact breakeven
+    slippage solved per ticker. Compare it against half the live
+    liquidity gate's max spread — the worst fill the gate allows.
 """
 
 import argparse
@@ -66,13 +71,15 @@ from datetime import date
 
 import yaml
 
-from options_screener.backtest import (DEFAULT_DELTA_GRID,
+from options_screener.backtest import (DEFAULT_COST_SWEEP,
+                                       DEFAULT_DELTA_GRID,
                                        DEFAULT_REGIME_FILTER,
                                        DEFAULT_SPREAD_BACKTEST,
                                        DEFAULT_SPREAD_WIDTH_SWEEP,
                                        DEFAULT_STRUCTURE_COMPARE,
                                        DEFAULT_SWEEP_GRID,
                                        build_backtest_payload,
+                                       build_cost_sweep_payload,
                                        build_delta_compare_multiwindow_payload,
                                        build_delta_compare_payload,
                                        build_delta_sweep_payload,
@@ -96,6 +103,7 @@ from options_screener.backtest import (DEFAULT_DELTA_GRID,
                                        parse_delta_windows,
                                        parse_regime_windows,
                                        render_backtest_markdown,
+                                       render_cost_sweep_markdown,
                                        render_delta_compare_markdown,
                                        render_delta_compare_multiwindow_markdown,
                                        render_delta_sweep_markdown,
@@ -117,6 +125,7 @@ from options_screener.backtest import (DEFAULT_DELTA_GRID,
                                        simulate_spreads_earnings_aware,
                                        split_by_iv_regime,
                                        summarize, summarize_spreads,
+                                       sweep_costs,
                                        sweep_deltas, sweep_exit_rules,
                                        sweep_skew_spreads,
                                        sweep_width_spreads)
@@ -229,7 +238,7 @@ def backtest_ticker(ticker, cfg, years, sweep=False, regimes=False,
                     earnings_calendar=None, dividend_calendar=None,
                     regime_filter=False, offset_years=0,
                     structure_compare=False, delta_sweep=False,
-                    delta_compare=False):
+                    delta_compare=False, cost_sweep=False):
     if structure_compare:
         closes = get_closes(ticker, period=f"{years}y")
         sc = cfg.get("structure_compare") or DEFAULT_STRUCTURE_COMPARE
@@ -292,6 +301,15 @@ def backtest_ticker(ticker, cfg, years, sweep=False, regimes=False,
                 "filtered": filt,
                 "calendar_dates": len(earnings_calendar.get(ticker, []))}
     closes = get_closes(ticker, period=f"{years}y")
+    if cost_sweep:
+        cs = cfg.get("cost_sweep") or DEFAULT_COST_SWEEP
+        trades = simulate(closes, cfg)
+        return sweep_costs(
+            trades,
+            cs.get("slippage_pcts",
+                   DEFAULT_COST_SWEEP["slippage_pcts"]),
+            cs.get("commission_per_contract",
+                   DEFAULT_COST_SWEEP["commission_per_contract"]))
     if delta_sweep or delta_compare:
         grid = cfg.get("delta_sweep") or DEFAULT_DELTA_GRID
         results = sweep_deltas(closes, cfg, grid["deltas"])
@@ -351,6 +369,10 @@ def main() -> int:
                          "default ranks on each ticker (v26; descriptive "
                          "only — ranks and gaps are compared, never "
                          "absolute P&L across tickers)")
+    ap.add_argument("--cost-sweep", action="store_true",
+                    help="run the v29 transaction-cost sensitivity "
+                         "instead of the plain backtest (grid from "
+                         "cost_sweep: in config)")
     ap.add_argument("--regimes", action="store_true",
                     help="split the plain backtest into low/high entry-IV "
                          "regimes at each ticker's median entry IV "
@@ -567,7 +589,8 @@ def main() -> int:
                                   offset_years=args.offset_years,
                                   structure_compare=args.structure_compare,
                                   delta_sweep=args.delta_sweep,
-                                  delta_compare=args.delta_compare)
+                                  delta_compare=args.delta_compare,
+                                  cost_sweep=args.cost_sweep)
             results[ticker] = res
             if args.structure_compare:
                 c, s = res["csp"]["summary"], res["spread"]["summary"]
@@ -667,6 +690,14 @@ def main() -> int:
                       f"#{row['default_rank']}/{row['deltas_ranked']} "
                       f"(${row['default_total_pnl']:+,.2f}), P&L gap {gap}"
                       + (" (thin)" if row["thin"] else ""))
+            elif args.cost_sweep:
+                be = res["breakeven_slippage"]
+                be_txt = (f"{be:.1%}" if be is not None
+                          else "none (gross P&L under commissions)")
+                worst = res["rows"][-1]
+                print(f"[{ticker}] breakeven slippage {be_txt}/side; "
+                      f"net P&L at {worst['slippage_pct']:.0%} "
+                      f"${worst['summary']['total_pnl']:+,.2f}")
             elif args.delta_sweep:
                 best = res[0]
                 default = next(r for r in res if r["is_default"])
@@ -814,6 +845,17 @@ def main() -> int:
         md_path, json_path = write_reports(payload, args.out_dir,
                                            "backtest-delta-compare",
                                            render_delta_compare_markdown)
+    elif args.cost_sweep:
+        cs = cfg.get("cost_sweep") or DEFAULT_COST_SWEEP
+        payload = build_cost_sweep_payload(
+            results, cfg,
+            cs.get("slippage_pcts",
+                   DEFAULT_COST_SWEEP["slippage_pcts"]),
+            cs.get("commission_per_contract",
+                   DEFAULT_COST_SWEEP["commission_per_contract"]))
+        md_path, json_path = write_reports(payload, args.out_dir,
+                                           "backtest-cost-sweep",
+                                           render_cost_sweep_markdown)
     elif args.delta_sweep:
         grid = cfg.get("delta_sweep") or DEFAULT_DELTA_GRID
         payload = build_delta_sweep_payload(results, cfg, grid["deltas"])

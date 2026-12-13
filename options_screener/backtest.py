@@ -3696,3 +3696,249 @@ def render_delta_compare_multiwindow_markdown(payload):
                  "paper-trade before risking capital._")
     lines.append("")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# v29: transaction-cost sensitivity.
+#
+# Every backtest above assumes fills at model mid with no commissions
+# (see ASSUMPTIONS). Premium selling lives or dies on exactly that
+# assumption: the edge per trade is a fraction of the premium, and
+# crossing a bid-ask spread takes a slice of the premium on entry and
+# again on the buy-back. v29 re-prices the SAME simulated trades under
+# a grid of slippage levels (a fraction of premium given up on each
+# side) plus a per-contract commission, and solves for the breakeven
+# slippage at which total model P&L reaches zero.
+#
+# The comparison that matters is against the live liquidity gate:
+# config liquidity.max_spread_pct (10%) caps (ask-bid)/mid, so selling
+# at the bid and buying back at the ask gives up at most ~5% of mid
+# per side on a contract that just passes the gate. If breakeven
+# slippage sits well above that half-spread, costs alone do not erase
+# the model edge; if it sits below, the edge only exists at mid.
+# Descriptive only — it changes no live gate.
+# ---------------------------------------------------------------------------
+
+DEFAULT_COST_SWEEP = {
+    "slippage_pcts": [0.0, 0.05, 0.10, 0.15, 0.20],
+    "commission_per_contract": 0.65,
+}
+
+
+def _trade_cost(trade, slippage_pct, commission_per_contract):
+    """Dollar cost of one trade at a slippage level (per contract).
+
+    Entry: the short put is sold below mid, giving up
+    slippage_pct x premium. Exit: a trade closed early is bought back
+    above mid, giving up slippage_pct x exit value, and pays a second
+    commission. A trade held to expiry settles at intrinsic — no
+    buy-back, so no exit slippage and no closing commission (any
+    assignment fee is broker-specific and deliberately not modeled).
+    """
+    cost = 100 * slippage_pct * trade["premium_per_share"]
+    cost += commission_per_contract
+    if trade["exit_reason"] != "expired":
+        cost += 100 * slippage_pct * trade["exit_value_per_share"]
+        cost += commission_per_contract
+    return cost
+
+
+def apply_costs(trades, slippage_pct, commission_per_contract):
+    """Copies of `trades` with P&L and return on risk net of costs.
+
+    The input trades are never mutated. Each copy gains `cost_per_contract`
+    so the drag is auditable trade by trade.
+    """
+    out = []
+    for t in trades:
+        cost = _trade_cost(t, slippage_pct, commission_per_contract)
+        pnl = t["pnl_per_contract"] - cost
+        adj = dict(t)
+        adj["cost_per_contract"] = round(cost, 2)
+        adj["pnl_per_contract"] = round(pnl, 2)
+        adj["return_on_risk"] = round(pnl / (t["strike"] * 100), 4)
+        out.append(adj)
+    return out
+
+
+def breakeven_slippage(trades, commission_per_contract):
+    """Slippage fraction at which total net P&L reaches zero.
+
+    Total cost is linear in slippage, so this is exact, not searched:
+    breakeven = (gross P&L - total commissions) / slippage base, where
+    the base is 100 x sum(premium + exit value of early-closed trades).
+    Returns None when there is nothing to solve: no trades, a zero
+    base, or gross P&L already at/below commissions alone (the model
+    loses money before any slippage — breakeven is not a positive
+    number worth printing).
+    """
+    if not trades:
+        return None
+    gross = sum(t["pnl_per_contract"] for t in trades)
+    commissions = sum(
+        commission_per_contract * (1 if t["exit_reason"] == "expired" else 2)
+        for t in trades)
+    base = 100 * sum(
+        t["premium_per_share"]
+        + (t["exit_value_per_share"] if t["exit_reason"] != "expired" else 0.0)
+        for t in trades)
+    if base <= 0 or gross - commissions <= 0:
+        return None
+    return round((gross - commissions) / base, 4)
+
+
+def sweep_costs(trades, slippage_pcts, commission_per_contract):
+    """Re-price one trade list at each slippage level.
+
+    Returns {"rows": [...], "breakeven_slippage": float|None,
+    "gross_premium": float}. Each row carries the net summary plus
+    total/avg cost and `pnl_retained` — net total P&L as a fraction
+    of the zero-slippage, zero-commission total (None when that total
+    is not positive, where a retained fraction would mislead).
+    """
+    gross_total = sum(t["pnl_per_contract"] for t in trades)
+    rows = []
+    for slip in slippage_pcts:
+        adj = apply_costs(trades, slip, commission_per_contract)
+        total_cost = sum(t["cost_per_contract"] for t in adj)
+        summary = summarize(adj)
+        rows.append({
+            "slippage_pct": slip,
+            "summary": summary,
+            "total_cost": round(total_cost, 2),
+            "avg_cost_per_trade": (round(total_cost / len(adj), 2)
+                                   if adj else None),
+            "pnl_retained": (round(summary["total_pnl"] / gross_total, 4)
+                             if gross_total > 0 else None),
+        })
+    return {
+        "rows": rows,
+        "breakeven_slippage": breakeven_slippage(
+            trades, commission_per_contract),
+        "gross_premium": round(
+            100 * sum(t["premium_per_share"] for t in trades), 2),
+    }
+
+
+def build_cost_sweep_payload(results, cfg, slippage_pcts,
+                             commission_per_contract):
+    """results: {ticker: sweep_costs(...)} -> JSON report payload."""
+    max_spread = cfg.get("liquidity", {}).get("max_spread_pct")
+    return {
+        "mode": "transaction-cost sensitivity sweep",
+        "slippage_pcts": slippage_pcts,
+        "commission_per_contract": commission_per_contract,
+        "liquidity_max_spread_pct": max_spread,
+        "half_spread_pct": (round(max_spread / 2, 4)
+                            if max_spread is not None else None),
+        "strategy": "cash-secured puts: ~30 delta, "
+                    f"{cfg['backtest'].get('entry_dte') or 'mid-band'} DTE",
+        "assumptions": ASSUMPTIONS + [
+            "Costs are applied to the SAME simulated trades at every "
+            "level — entries, strikes and exits do not change; only "
+            "the fills get worse. In reality worse fills can also "
+            "change which exit triggers first; that second-order "
+            "effect is not modeled.",
+            "Slippage is a fraction of premium given up per side: "
+            "sell at premium x (1 - s), buy back at exit value x "
+            "(1 + s). Trades held to expiry settle at intrinsic and "
+            "pay no exit slippage or closing commission; assignment "
+            "fees are broker-specific and not modeled.",
+            "The live liquidity gate caps (ask-bid)/mid at "
+            "liquidity.max_spread_pct, so crossing the full spread "
+            "on a just-passing contract costs about half that per "
+            "side — compare breakeven slippage against that "
+            "half-spread, not against zero.",
+            "Breakeven slippage is exact arithmetic on model P&L, "
+            "not a forecast: a high breakeven means costs alone do "
+            "not erase the MODEL edge, which itself rests on the "
+            "flat-IV proxy above.",
+        ],
+        "tickers": results,
+    }
+
+
+def _cost_row_md(row):
+    s = row["summary"]
+    if s["trades"] == 0:
+        return f"| {row['slippage_pct']:.0%} | 0 | — | — | — | — | — |"
+    retained = (f"{row['pnl_retained']:.0%}"
+                if row["pnl_retained"] is not None else "—")
+    return (f"| {row['slippage_pct']:.0%} | {s['trades']} | "
+            f"{s['win_rate']:.1%} | ${s['total_pnl']:+,.2f} | "
+            f"${row['total_cost']:,.2f} | "
+            f"${row['avg_cost_per_trade']:,.2f} | {retained} |")
+
+
+def render_cost_sweep_markdown(payload):
+    """Human-readable transaction-cost sweep report."""
+    lines = ["# Options Screener — Transaction-Cost Sensitivity "
+             "(research only)",
+             "",
+             "> **Model-based simulation.** Every other backtest in "
+             "this repo fills at model mid with no commissions. This "
+             "one re-prices the same trades giving up a slice of "
+             "premium on each side, plus commission, and solves for "
+             "the slippage at which the model edge reaches zero.",
+             "",
+             f"**Strategy:** {payload['strategy']}",
+             f"**Commission:** ${payload['commission_per_contract']:.2f} "
+             "per contract per side (closing commission only when a "
+             "trade is bought back early).",
+             ""]
+    if payload["half_spread_pct"] is not None:
+        lines.append(
+            f"**Live-gate yardstick:** the liquidity gate allows a "
+            f"spread up to {payload['liquidity_max_spread_pct']:.0%} "
+            f"of mid, so crossing it costs about "
+            f"{payload['half_spread_pct']:.1%} of premium per side. "
+            "Breakeven slippage above that means costs alone do not "
+            "erase the model edge; below it, the edge exists only "
+            "near mid.")
+        lines.append("")
+    for ticker, res in payload["tickers"].items():
+        lines.append(f"## {ticker}")
+        lines.append("")
+        lines.append("| Slippage/side | Trades | Win rate | Net P&L | "
+                     "Total cost | Avg cost/trade | P&L retained |")
+        lines.append("|---------------|--------|----------|---------|"
+                     "------------|----------------|--------------|")
+        for row in res["rows"]:
+            lines.append(_cost_row_md(row))
+        lines.append("")
+        be = res["breakeven_slippage"]
+        if be is None:
+            lines.append(
+                "Breakeven slippage: **none** — gross model P&L does "
+                "not clear commissions alone on this window, so there "
+                "is no positive slippage level to solve for.")
+        else:
+            lines.append(
+                f"Breakeven slippage: **{be:.1%} of premium per side** "
+                f"(gross premium collected ${res['gross_premium']:,.2f} "
+                "per contract across all trades).")
+        lines.append("")
+    lines.append("## How to read this")
+    lines.append("")
+    lines.append("- Read the row nearest the live-gate half-spread "
+                 "first: that is roughly the worst fill the screener's "
+                 "own liquidity filter allows, on both sides.")
+    lines.append("- P&L retained falls faster than slippage rises "
+                 "because the buy-back side is charged on the exit "
+                 "value too — a trade closed at a loss pays slippage "
+                 "on a larger number than it collected.")
+    lines.append("- A breakeven far above the half-spread does not "
+                 "make the strategy good; it only removes one "
+                 "objection (costs) from a model whose IV proxy and "
+                 "flat-IV pricing carry their own error.")
+    lines.append("")
+    lines.append("## Assumptions & limitations")
+    lines.append("")
+    for a in payload["assumptions"]:
+        lines.append(f"- {a}")
+    lines.append("")
+    lines.append("_Educational research tool, not financial advice. "
+                 "Options involve substantial risk of loss; "
+                 "paper-trade before risking capital._")
+    lines.append("")
+    return "\n".join(lines)

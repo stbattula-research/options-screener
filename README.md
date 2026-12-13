@@ -689,6 +689,32 @@ filter. Thin cells print but never count. Space the offsets at least
 periods. Several windows agreeing is still not a rule, and the mode
 never changes the live −0.30 target.
 
+## Transaction-cost sensitivity (v29)
+
+Every backtest above fills at model mid with no commissions — the
+assumption premium selling can least afford, since the edge per trade
+is a fraction of the premium and crossing a bid-ask spread takes a
+slice of that premium on entry and again on the buy-back.
+`python backtest.py --cost-sweep --all` re-prices the same simulated
+trades giving up 0–20% of premium per side (sell below mid, buy back
+above mid; a trade held to expiry settles at intrinsic and pays no
+exit cost) plus $0.65/contract commission per side, and solves the
+exact breakeven slippage at which total model P&L reaches zero.
+
+The yardstick is the live liquidity gate: it allows a spread up to
+10% of mid, so crossing the full spread on a just-passing contract
+costs about 5% of premium per side. On the 2026-12-12 two-year smoke
+run, only 7 of 15 tickers had a breakeven above that 5% half-spread
+(median of the solvable ones: 5.1%), 4 had no breakeven at all
+(gross model P&L already negative before costs), and SPY's breakeven
+was 1.5% — its model edge exists only with fills well inside the
+spread. That does not make the screener wrong: real fills on liquid
+names often land near mid, and the flat-IV model understates the
+premium real skew pays. It does mean every P&L number in this repo
+should be read as a mid-fill ceiling, and the cost row nearest 5% is
+the honest planning number. Descriptive only — it changes no live
+gate, and tightening the spread gate is the owner's call.
+
 ## Roadmap
 
 - v2: ✅ bull-put-spread signals (shipped 2026-10-10); ✅ model-based
@@ -906,6 +932,14 @@ never changes the live −0.30 target.
   it is not a live entry filter. On a 2y SPY smoke run the high-IV regime
   won 86% vs 64% low-IV, but with the larger max drawdown — extra premium
   paid for extra risk on that period).
+- v29: ✅ transaction-cost sensitivity (shipped 2026-12-12:
+  `python backtest.py --cost-sweep --all` re-prices the same trades at
+  0–20% of premium slippage per side plus $0.65 commission and solves
+  the exact breakeven slippage per ticker. Two-year smoke: only 7 of
+  15 tickers break even above the 5% half-spread the live liquidity
+  gate allows, 4 have no breakeven (gross P&L already negative), SPY
+  breaks even at 1.5% — repo P&L numbers are mid-fill ceilings.
+  Descriptive only; no live gate changes.)
 - Later, only with explicit approval at each stage: paper-trading broker
   integration. **Live auto-trading is never in scope without the owner's
   explicit go-ahead.**
