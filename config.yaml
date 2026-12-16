@@ -246,6 +246,10 @@ paper:
 # breakeven against half of liquidity.max_spread_pct (5% at the shipped
 # 10% gate) — roughly the worst fill the live gate allows. Descriptive
 # only; it changes no live gate. Run: python backtest.py --cost-sweep --all
+# v30 reuses this grid for --structure-cost-compare: v20's CSP-vs-spread
+# trades re-priced net of costs, charged per leg (the spread crosses two
+# bid-ask spreads and pays two commissions per side), with the exact flip
+# slippage where the gross ranking reverses. Descriptive only.
 cost_sweep:
   slippage_pcts: [0.0, 0.05, 0.10, 0.15, 0.20]
   commission_per_contract: 0.65

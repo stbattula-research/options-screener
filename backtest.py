@@ -61,6 +61,11 @@ Usage:
     (fraction of premium) plus commission, with the exact breakeven
     slippage solved per ticker. Compare it against half the live
     liquidity gate's max spread — the worst fill the gate allows.
+    --structure-cost-compare re-prices the v20 CSP-vs-spread trades
+    under that same cost grid, charged per leg (v30: the spread
+    crosses two bid-ask spreads and pays two commissions per side),
+    and solves the exact flip slippage where the gross ranking
+    reverses. Descriptive only — it picks no structure.
 """
 
 import argparse
@@ -92,6 +97,7 @@ from options_screener.backtest import (DEFAULT_COST_SWEEP,
                                        build_spread_earnings_payload,
                                        build_spread_payload,
                                        build_structure_compare_payload,
+                                       build_structure_cost_payload,
                                        build_sweep_payload,
                                        build_width_payload,
                                        compare_delta_sweeps,
@@ -116,6 +122,7 @@ from options_screener.backtest import (DEFAULT_COST_SWEEP,
                                        render_spread_earnings_markdown,
                                        render_spread_markdown,
                                        render_structure_compare_markdown,
+                                       render_structure_cost_markdown,
                                        render_sweep_markdown,
                                        render_width_markdown,
                                        simulate, simulate_earnings_aware,
@@ -125,7 +132,7 @@ from options_screener.backtest import (DEFAULT_COST_SWEEP,
                                        simulate_spreads_earnings_aware,
                                        split_by_iv_regime,
                                        summarize, summarize_spreads,
-                                       sweep_costs,
+                                       sweep_costs, sweep_structure_costs,
                                        sweep_deltas, sweep_exit_rules,
                                        sweep_skew_spreads,
                                        sweep_width_spreads)
@@ -238,7 +245,25 @@ def backtest_ticker(ticker, cfg, years, sweep=False, regimes=False,
                     earnings_calendar=None, dividend_calendar=None,
                     regime_filter=False, offset_years=0,
                     structure_compare=False, delta_sweep=False,
-                    delta_compare=False, cost_sweep=False):
+                    delta_compare=False, cost_sweep=False,
+                    structure_cost_compare=False):
+    if structure_cost_compare:
+        closes = get_closes(ticker, period=f"{years}y")
+        sc = cfg.get("structure_compare") or DEFAULT_STRUCTURE_COMPARE
+        comparison = compare_structures(
+            closes, cfg,
+            sc.get("skew", DEFAULT_STRUCTURE_COMPARE["skew"]),
+            sc.get("width_pct", DEFAULT_STRUCTURE_COMPARE["width_pct"]))
+        cs = cfg.get("cost_sweep") or DEFAULT_COST_SWEEP
+        max_spread = cfg.get("liquidity", {}).get("max_spread_pct")
+        return sweep_structure_costs(
+            comparison,
+            cs.get("slippage_pcts",
+                   DEFAULT_COST_SWEEP["slippage_pcts"]),
+            cs.get("commission_per_contract",
+                   DEFAULT_COST_SWEEP["commission_per_contract"]),
+            yardstick_slippage=(round(max_spread / 2, 4)
+                                if max_spread is not None else None))
     if structure_compare:
         closes = get_closes(ticker, period=f"{years}y")
         sc = cfg.get("structure_compare") or DEFAULT_STRUCTURE_COMPARE
@@ -433,6 +458,15 @@ def main() -> int:
                          "reported side by side with avg max loss per "
                          "contract next to avg P&L per trade. Spread skew "
                          "and width come from structure_compare: in config.")
+    ap.add_argument("--structure-cost-compare", action="store_true",
+                    help="run the v30 cost-adjusted head-to-head: v20's "
+                         "CSP-vs-spread trades re-priced under the v29 "
+                         "cost grid (cost_sweep: in config), charged per "
+                         "leg — the spread crosses two bid-ask spreads "
+                         "and pays two commissions per side. Reports "
+                         "net winner per level, each structure's "
+                         "breakeven, and the exact flip slippage where "
+                         "the gross ranking reverses. Descriptive only.")
     ap.add_argument("--earnings-calendar", default=None, metavar="FILE",
                     help="JSON file {ticker: [\"YYYY-MM-DD\", ...]} of known "
                          "earnings dates: re-run the simulation with the "
@@ -590,9 +624,25 @@ def main() -> int:
                                   structure_compare=args.structure_compare,
                                   delta_sweep=args.delta_sweep,
                                   delta_compare=args.delta_compare,
-                                  cost_sweep=args.cost_sweep)
+                                  cost_sweep=args.cost_sweep,
+                                  structure_cost_compare=(
+                                      args.structure_cost_compare))
             results[ticker] = res
-            if args.structure_compare:
+            if args.structure_cost_compare:
+                flip = res["flip_slippage"]
+                flip_txt = (f"{flip:.1%}/side/leg" if flip is not None
+                            else "none")
+                y = res["yardstick"]
+                y_txt = (f"; at {y['slippage_pct']:.1%} yardstick "
+                         f"{y['winner']} leads "
+                         f"(CSP ${y['csp_net_total_pnl']:+,.2f} vs spread "
+                         f"${y['spread_net_total_pnl']:+,.2f})"
+                         if y is not None else "")
+                print(f"[{ticker}] gross winner {res['gross_winner']} "
+                      f"(CSP ${res['csp']['gross_total_pnl']:+,.2f} vs "
+                      f"spread ${res['spread']['gross_total_pnl']:+,.2f}); "
+                      f"flip slippage {flip_txt}{y_txt}")
+            elif args.structure_compare:
                 c, s = res["csp"]["summary"], res["spread"]["summary"]
                 cml = res["csp"]["avg_max_loss_per_contract"]
                 sml = res["spread"]["avg_max_loss_per_contract"]
@@ -845,6 +895,20 @@ def main() -> int:
         md_path, json_path = write_reports(payload, args.out_dir,
                                            "backtest-delta-compare",
                                            render_delta_compare_markdown)
+    elif args.structure_cost_compare:
+        sc = cfg.get("structure_compare") or DEFAULT_STRUCTURE_COMPARE
+        cs = cfg.get("cost_sweep") or DEFAULT_COST_SWEEP
+        payload = build_structure_cost_payload(
+            results, cfg,
+            sc.get("skew", DEFAULT_STRUCTURE_COMPARE["skew"]),
+            sc.get("width_pct", DEFAULT_STRUCTURE_COMPARE["width_pct"]),
+            cs.get("slippage_pcts",
+                   DEFAULT_COST_SWEEP["slippage_pcts"]),
+            cs.get("commission_per_contract",
+                   DEFAULT_COST_SWEEP["commission_per_contract"]))
+        md_path, json_path = write_reports(
+            payload, args.out_dir, "backtest-structure-cost-compare",
+            render_structure_cost_markdown)
     elif args.cost_sweep:
         cs = cfg.get("cost_sweep") or DEFAULT_COST_SWEEP
         payload = build_cost_sweep_payload(

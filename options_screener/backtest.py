@@ -897,6 +897,11 @@ def simulate_spread_trade(prices, entry_day, dte, sigma_atm, cfg, skew,
     and max_loss_per_contract. Trades are recorded even when the credit
     rule fails — that is the point: the report counts how often the
     rule passes, rather than hiding the failures by never opening.
+
+    v30 adds the gross leg values (short/long premium at entry, short/
+    long value at exit): a spread crosses TWO bid-ask spreads and pays
+    two commissions per side, so costing it on the net credit alone
+    would understate the drag. Net fields are unchanged.
     """
     r = cfg["risk_free_rate"]
     strat = cfg["strategy"]
@@ -910,8 +915,11 @@ def simulate_spread_trade(prices, entry_day, dte, sigma_atm, cfg, skew,
     short_strike = strike_for_delta(S, T, r, sigma_atm, strat["target_delta"])
     long_strike = short_strike * (1.0 - width_pct)
     width = short_strike - long_strike
-    net_credit = spread_value_at(S, short_strike, long_strike, T, r,
-                                 sigma_atm, skew)
+    short_premium = bs_put_value_skewed(S, short_strike, T, r,
+                                        sigma_atm, skew)
+    long_premium = bs_put_value_skewed(S, long_strike, T, r,
+                                       sigma_atm, skew)
+    net_credit = short_premium - long_premium
     entry_delta = bs_put_delta(S, short_strike, T, r, sigma_atm)
     min_credit_fraction = cfg.get("spread", {}).get("min_credit_fraction", 0.33)
 
@@ -919,26 +927,34 @@ def simulate_spread_trade(prices, entry_day, dte, sigma_atm, cfg, skew,
     loss_trigger = net_credit * (1 + ex["loss_manage_multiple"])
 
     reason, exit_day, exit_value = "expired", expiry_day, None
+    exit_short_value = exit_long_value = None
     for j in range(entry_day + 1, expiry_day + 1):
         t_rem = (expiry_day - j) / 365.0
         if t_rem <= 0:
-            v = (max(short_strike - prices[j], 0.0)
-                 - max(long_strike - prices[j], 0.0))
+            leg_short = max(short_strike - prices[j], 0.0)
+            leg_long = max(long_strike - prices[j], 0.0)
         else:
-            v = spread_value_at(prices[j], short_strike, long_strike,
-                                t_rem, r, sigma_atm, skew)
+            leg_short = bs_put_value_skewed(prices[j], short_strike,
+                                            t_rem, r, sigma_atm, skew)
+            leg_long = bs_put_value_skewed(prices[j], long_strike,
+                                           t_rem, r, sigma_atm, skew)
+        v = leg_short - leg_long
         if v <= profit_trigger:
             reason, exit_day, exit_value = "profit", j, v
+            exit_short_value, exit_long_value = leg_short, leg_long
             break
         if j < expiry_day and (expiry_day - j) <= ex["manage_dte"]:
             reason, exit_day, exit_value = "time", j, v
+            exit_short_value, exit_long_value = leg_short, leg_long
             break
         if j < expiry_day and v >= loss_trigger:
             reason, exit_day, exit_value = "loss", j, v
+            exit_short_value, exit_long_value = leg_short, leg_long
             break
-    if exit_value is None:  # held to expiry: intrinsic spread value
-        exit_value = (max(short_strike - prices[expiry_day], 0.0)
-                      - max(long_strike - prices[expiry_day], 0.0))
+    if exit_value is None:  # held to expiry: intrinsic leg values
+        exit_short_value = max(short_strike - prices[expiry_day], 0.0)
+        exit_long_value = max(long_strike - prices[expiry_day], 0.0)
+        exit_value = exit_short_value - exit_long_value
 
     pnl_per_share = net_credit - exit_value
     return {
@@ -955,11 +971,15 @@ def simulate_spread_trade(prices, entry_day, dte, sigma_atm, cfg, skew,
         "delta": round(entry_delta, 3),
         "premium_per_share": round(net_credit, 3),
         "net_credit_per_share": round(net_credit, 3),
+        "short_premium_per_share": round(short_premium, 3),
+        "long_premium_per_share": round(long_premium, 3),
         "credit_fraction": round(net_credit / width, 4) if width > 0 else None,
         "passes_credit_rule": bool(width > 0 and net_credit / width >= min_credit_fraction),
         "max_loss_per_contract": round(max(width - net_credit, 0.0) * 100, 2),
         "exit_reason": reason,
         "exit_value_per_share": round(exit_value, 3),
+        "exit_short_value_per_share": round(exit_short_value, 3),
+        "exit_long_value_per_share": round(exit_long_value, 3),
         "pnl_per_contract": round(pnl_per_share * 100, 2),
         # return on the defined-risk capital actually at stake
         "return_on_risk": round(pnl_per_share / max(width - net_credit, 1e-9), 4),
@@ -3931,6 +3951,453 @@ def render_cost_sweep_markdown(payload):
                  "make the strategy good; it only removes one "
                  "objection (costs) from a model whose IV proxy and "
                  "flat-IV pricing carry their own error.")
+    lines.append("")
+    lines.append("## Assumptions & limitations")
+    lines.append("")
+    for a in payload["assumptions"]:
+        lines.append(f"- {a}")
+    lines.append("")
+    lines.append("_Educational research tool, not financial advice. "
+                 "Options involve substantial risk of loss; "
+                 "paper-trade before risking capital._")
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# v30: cost-adjusted CSP vs bull-put-spread head-to-head.
+#
+# v20 compared the two structures gross (mid fills, no commissions) and
+# v29 priced transaction costs on the CSP alone. Neither answers the
+# question the pair leaves open: does the v20 winner still win once
+# fills cost money? The structures do not pay the same toll. A CSP
+# crosses ONE bid-ask spread and pays one commission per side; a bull
+# put spread crosses TWO (sell the short leg below mid, buy the long
+# leg above mid, and reverse both on an early close) and pays two
+# commissions per side. Costing the spread on its NET credit — the
+# only premium field it carried before v30 — would understate that
+# toll, because slippage is charged on each leg's gross value, and
+# the legs are each larger than the net. simulate_spread_trade now
+# records the gross leg values so this mode can charge them honestly.
+#
+# v30 re-prices the SAME v20 trades (same schedule, strikes, exits)
+# under the v29 slippage grid, per structure, and reports: net P&L per
+# structure at each level, each structure's exact breakeven slippage,
+# the winner gross vs at the live-gate half-spread yardstick, and the
+# flip slippage — the exact level at which the gross ranking reverses,
+# solved in closed form because both net P&Ls are linear in slippage.
+# Descriptive only: it changes no live gate and picks no structure;
+# which structure to run is the owner's call.
+# ---------------------------------------------------------------------------
+
+
+def _structure_cost_components(trade, structure):
+    """(slippage base in dollars, commission count) for one trade.
+
+    The slippage base is what a 100%-of-premium slippage would cost:
+    100 x the gross per-share values crossed. CSP: the premium, plus
+    the exit value on an early close. Spread: BOTH legs at entry
+    (short premium + long premium), plus both legs at exit on an
+    early close. A trade held to expiry settles at intrinsic — no
+    exit crossing, no closing commission(s). Spread trades without
+    the v30 leg fields raise instead of silently costing on the net
+    credit, which would understate the drag.
+    """
+    if structure == "csp":
+        base = 100 * trade["premium_per_share"]
+        commissions = 1
+        if trade["exit_reason"] != "expired":
+            base += 100 * trade["exit_value_per_share"]
+            commissions += 1
+        return base, commissions
+    if structure == "spread":
+        leg_fields = ("short_premium_per_share", "long_premium_per_share",
+                      "exit_short_value_per_share",
+                      "exit_long_value_per_share")
+        missing = [f for f in leg_fields if f not in trade]
+        if missing:
+            raise ValueError(
+                "spread trade is missing gross leg fields "
+                f"{missing}: costing on the net credit would understate "
+                "the two-leg drag (re-simulate with the current "
+                "simulate_spread_trade)")
+        base = 100 * (trade["short_premium_per_share"]
+                      + trade["long_premium_per_share"])
+        commissions = 2
+        if trade["exit_reason"] != "expired":
+            base += 100 * (trade["exit_short_value_per_share"]
+                           + trade["exit_long_value_per_share"])
+            commissions += 2
+        return base, commissions
+    raise ValueError(f"unknown structure {structure!r}: want 'csp' "
+                     "or 'spread'")
+
+
+def apply_structure_costs(trades, structure, slippage_pct,
+                          commission_per_contract):
+    """Copies of `trades` with P&L net of structure-aware costs.
+
+    Input trades are never mutated. Each copy gains
+    `cost_per_contract`. Return on risk is recomputed on the same
+    capital base the gross trade used: strike x 100 for the CSP,
+    max loss per contract for the spread.
+    """
+    out = []
+    for t in trades:
+        base, n_commissions = _structure_cost_components(t, structure)
+        cost = slippage_pct * base + n_commissions * commission_per_contract
+        pnl = t["pnl_per_contract"] - cost
+        adj = dict(t)
+        adj["cost_per_contract"] = round(cost, 2)
+        adj["pnl_per_contract"] = round(pnl, 2)
+        capital = (t["strike"] * 100 if structure == "csp"
+                   else t["max_loss_per_contract"])
+        adj["return_on_risk"] = (round(pnl / capital, 4)
+                                 if capital > 0 else None)
+        out.append(adj)
+    return out
+
+
+def _net_pnl_line(trades, structure, commission_per_contract):
+    """(intercept, slope) of total net P&L as a function of slippage.
+
+    Net(s) = gross - commissions - s x slippage base. Both structures
+    are lines in s, which is what makes breakeven and flip exact.
+    """
+    gross = sum(t["pnl_per_contract"] for t in trades)
+    base = 0.0
+    commissions = 0.0
+    for t in trades:
+        b, n = _structure_cost_components(t, structure)
+        base += b
+        commissions += n * commission_per_contract
+    return gross - commissions, -base
+
+
+def structure_breakeven_slippage(trades, structure,
+                                 commission_per_contract):
+    """Slippage fraction at which this structure's net P&L hits zero.
+
+    Same contract as v29's breakeven_slippage: None when there are no
+    trades, the slippage base is zero, or gross P&L does not clear
+    commissions alone.
+    """
+    if not trades:
+        return None
+    intercept, slope = _net_pnl_line(trades, structure,
+                                     commission_per_contract)
+    if slope >= 0 or intercept <= 0:
+        return None
+    return round(intercept / -slope, 4)
+
+
+def flip_slippage(csp_trades, spread_trades, commission_per_contract):
+    """Slippage at which the CSP-vs-spread net ranking reverses.
+
+    Solves net_csp(s) == net_spread(s) exactly. Returns the crossing
+    when it sits at a non-negative slippage (below it one structure
+    leads, above it the other does); None when the lines are parallel
+    (equal slippage bases — costs can never flip the ranking) or the
+    crossing is negative (the gross leader also has the smaller cost
+    slope, so costs only widen its lead).
+    """
+    if not csp_trades or not spread_trades:
+        return None
+    c_int, c_slope = _net_pnl_line(csp_trades, "csp",
+                                   commission_per_contract)
+    s_int, s_slope = _net_pnl_line(spread_trades, "spread",
+                                   commission_per_contract)
+    if math.isclose(c_slope, s_slope, rel_tol=1e-9, abs_tol=1e-9):
+        return None
+    crossing = (s_int - c_int) / (c_slope - s_slope)
+    if crossing < 0:
+        return None
+    return round(crossing, 4)
+
+
+def _winner(csp_total, spread_total):
+    if csp_total > spread_total:
+        return "csp"
+    if spread_total > csp_total:
+        return "spread"
+    return "tie"
+
+
+def sweep_structure_costs(comparison, slippage_pcts,
+                          commission_per_contract, yardstick_slippage=None):
+    """Re-price one v20 comparison under the slippage grid.
+
+    `comparison` is a compare_structures() result. Returns per-level
+    rows (net summary + total/avg cost per structure, winner, gap),
+    each structure's breakeven, the flip slippage, and — when a
+    yardstick slippage is given (half the live liquidity gate) — the
+    winner and net P&Ls at exactly that level, solved from the lines
+    rather than read off the nearest grid row.
+    """
+    sides = {}
+    for structure in ("csp", "spread"):
+        trades = comparison[structure]["trades"]
+        rows = []
+        for slip in slippage_pcts:
+            adj = apply_structure_costs(trades, structure, slip,
+                                        commission_per_contract)
+            total_cost = sum(t["cost_per_contract"] for t in adj)
+            summary = (summarize(adj) if structure == "csp"
+                       else summarize_spreads(adj))
+            rows.append({
+                "slippage_pct": slip,
+                "summary": summary,
+                "total_cost": round(total_cost, 2),
+                "avg_cost_per_trade": (round(total_cost / len(adj), 2)
+                                       if adj else None),
+            })
+        sides[structure] = {
+            "trades": len(trades),
+            "gross_total_pnl": comparison[structure]["summary"]["total_pnl"],
+            "avg_max_loss_per_contract":
+                comparison[structure]["avg_max_loss_per_contract"],
+            "skipped": comparison[structure]["skipped"],
+            "breakeven_slippage": structure_breakeven_slippage(
+                trades, structure, commission_per_contract),
+            "rows": rows,
+        }
+    levels = []
+    for i, slip in enumerate(slippage_pcts):
+        c_total = sides["csp"]["rows"][i]["summary"]["total_pnl"]
+        s_total = sides["spread"]["rows"][i]["summary"]["total_pnl"]
+        levels.append({
+            "slippage_pct": slip,
+            "csp_net_total_pnl": c_total,
+            "spread_net_total_pnl": s_total,
+            "gap_csp_minus_spread": round(c_total - s_total, 2),
+            "winner": _winner(c_total, s_total),
+        })
+    yardstick = None
+    if yardstick_slippage is not None:
+        nets = {}
+        for structure in ("csp", "spread"):
+            intercept, slope = _net_pnl_line(
+                comparison[structure]["trades"], structure,
+                commission_per_contract)
+            nets[structure] = round(intercept
+                                    + slope * yardstick_slippage, 2)
+        yardstick = {
+            "slippage_pct": yardstick_slippage,
+            "csp_net_total_pnl": nets["csp"],
+            "spread_net_total_pnl": nets["spread"],
+            "gap_csp_minus_spread": round(nets["csp"] - nets["spread"], 2),
+            "winner": _winner(nets["csp"], nets["spread"]),
+        }
+    return {
+        "attempts": comparison["attempts"],
+        "skew": comparison["skew"],
+        "width_pct": comparison["width_pct"],
+        "gross_winner": _winner(sides["csp"]["gross_total_pnl"],
+                                sides["spread"]["gross_total_pnl"]),
+        "flip_slippage": flip_slippage(comparison["csp"]["trades"],
+                                       comparison["spread"]["trades"],
+                                       commission_per_contract),
+        "yardstick": yardstick,
+        "levels": levels,
+        "csp": sides["csp"],
+        "spread": sides["spread"],
+    }
+
+
+def build_structure_cost_payload(results, cfg, skew, width_pct,
+                                 slippage_pcts, commission_per_contract):
+    """results: {ticker: sweep_structure_costs(...)} -> JSON payload."""
+    max_spread = cfg.get("liquidity", {}).get("max_spread_pct")
+    half_spread = (round(max_spread / 2, 4)
+                   if max_spread is not None else None)
+    readable = [r for r in results.values()
+                if r["csp"]["trades"] and r["spread"]["trades"]]
+    summary = {
+        "tickers": len(results),
+        "readable_tickers": len(readable),
+        "gross_winner_counts": {
+            w: sum(1 for r in readable if r["gross_winner"] == w)
+            for w in ("csp", "spread", "tie")},
+        "yardstick_winner_counts": (
+            {w: sum(1 for r in readable
+                    if r["yardstick"] and r["yardstick"]["winner"] == w)
+             for w in ("csp", "spread", "tie")}
+            if half_spread is not None else None),
+        "flips_at_or_below_yardstick": (
+            sum(1 for r in readable
+                if r["flip_slippage"] is not None
+                and r["flip_slippage"] <= half_spread)
+            if half_spread is not None else None),
+    }
+    return {
+        "mode": "cost-adjusted CSP vs bull-put-spread head-to-head",
+        "skew": skew,
+        "width_pct": width_pct,
+        "slippage_pcts": slippage_pcts,
+        "commission_per_contract": commission_per_contract,
+        "liquidity_max_spread_pct": max_spread,
+        "half_spread_pct": half_spread,
+        "strategy": "same ~30-delta short put, "
+                    f"{cfg['backtest'].get('entry_dte') or 'mid-band'} DTE, "
+                    "same attempt schedule, same exit rules — v20's "
+                    "trades re-priced under v29's cost grid, charged "
+                    "per leg",
+        "summary": summary,
+        "assumptions": ASSUMPTIONS + [
+            "Costs are applied to the SAME v20 trades at every level — "
+            "entries, strikes and exits do not change; only the fills "
+            "get worse. In reality worse fills can also change which "
+            "exit triggers first; that second-order effect is not "
+            "modeled (same caveat as v29).",
+            "The CSP crosses one bid-ask spread per side and pays one "
+            "commission per side. The spread crosses TWO — short leg "
+            "and long leg, each charged slippage on its own gross "
+            "value, not on the net credit — and pays two commissions "
+            "per side. Trades held to expiry settle at intrinsic and "
+            "pay no exit crossing or closing commission(s).",
+            "Slippage is a fraction of each crossed leg's value given "
+            "up per side. The live liquidity gate caps (ask-bid)/mid "
+            "at liquidity.max_spread_pct, so crossing the full spread "
+            "on a just-passing contract costs about half that per "
+            "side — the yardstick row. Real fills on liquid names "
+            "often land nearer mid, and multi-leg orders can price "
+            "better than leg-by-leg crossing; this mode charges the "
+            "pessimistic leg-by-leg toll on purpose.",
+            "Flip slippage is exact arithmetic on model P&L (both net "
+            "P&Ls are linear in slippage), not a forecast. A flip "
+            "below the yardstick means the gross ranking does not "
+            "survive gate-worst fills; no flip means costs alone never "
+            "reverse it. Neither picks a structure — capital at risk "
+            "still differs by construction (avg max loss is printed), "
+            "and avg return on risk is still not comparable across "
+            "structures.",
+        ],
+        "tickers": results,
+    }
+
+
+def _structure_cost_level_md(level, res):
+    i = res["levels"].index(level)
+    c_cost = res["csp"]["rows"][i]["total_cost"]
+    s_cost = res["spread"]["rows"][i]["total_cost"]
+    winner = {"csp": "CSP", "spread": "spread", "tie": "tie"}[level["winner"]]
+    return (f"| {level['slippage_pct']:.0%} | "
+            f"${level['csp_net_total_pnl']:+,.2f} | "
+            f"${level['spread_net_total_pnl']:+,.2f} | "
+            f"${level['gap_csp_minus_spread']:+,.2f} | {winner} | "
+            f"${c_cost:,.2f} | ${s_cost:,.2f} |")
+
+
+def render_structure_cost_markdown(payload):
+    """Human-readable cost-adjusted head-to-head report."""
+    lines = ["# Options Screener — CSP vs Spread, Net of Costs "
+             "(research only)",
+             "",
+             "> **Model-based simulation.** v20 compared the structures "
+             "gross and v29 priced costs on the CSP alone. This mode "
+             "re-prices the same head-to-head trades under the cost "
+             "grid, charging the spread for both legs it crosses — "
+             "the toll is not the same, so the gross winner is not "
+             "automatically the net winner.",
+             "",
+             f"**Strategy:** {payload['strategy']}",
+             f"**Spread skew:** {payload['skew']}. **Spread width:** "
+             f"{payload['width_pct']:.0%} of the short strike. "
+             f"**Commission:** ${payload['commission_per_contract']:.2f} "
+             "per contract per leg per side.",
+             ""]
+    if payload["half_spread_pct"] is not None:
+        lines.append(
+            f"**Live-gate yardstick:** the liquidity gate allows a "
+            f"spread up to {payload['liquidity_max_spread_pct']:.0%} "
+            f"of mid, so crossing it costs about "
+            f"{payload['half_spread_pct']:.1%} per side per leg. The "
+            "yardstick winner below is solved at exactly that level, "
+            "not read off the nearest grid row.")
+        lines.append("")
+    s = payload["summary"]
+    if s["readable_tickers"]:
+        lines.append(
+            f"**Across {s['readable_tickers']} readable tickers:** "
+            f"gross winner CSP {s['gross_winner_counts']['csp']}, "
+            f"spread {s['gross_winner_counts']['spread']}, "
+            f"tie {s['gross_winner_counts']['tie']}.")
+        if s["yardstick_winner_counts"] is not None:
+            lines.append(
+                f"At the yardstick: CSP "
+                f"{s['yardstick_winner_counts']['csp']}, spread "
+                f"{s['yardstick_winner_counts']['spread']}, tie "
+                f"{s['yardstick_winner_counts']['tie']}; "
+                f"{s['flips_at_or_below_yardstick']} ranking(s) flip "
+                "at or below the yardstick.")
+        lines.append("")
+    for ticker, res in payload["tickers"].items():
+        lines.append(f"## {ticker} — {res['attempts']} entry attempts")
+        lines.append("")
+        for label, key in (("Cash-secured put", "csp"),
+                           ("Bull put spread", "spread")):
+            side = res[key]
+            be = side["breakeven_slippage"]
+            be_txt = (f"{be:.1%}/side" if be is not None
+                      else "none (gross P&L under commissions)")
+            max_loss = side["avg_max_loss_per_contract"]
+            max_loss_txt = (f"${max_loss:,.2f}" if max_loss is not None
+                            else "—")
+            lines.append(
+                f"- {label}: {side['trades']} trades, gross "
+                f"${side['gross_total_pnl']:+,.2f}, avg max loss "
+                f"{max_loss_txt}, breakeven slippage {be_txt}.")
+        lines.append("")
+        lines.append("| Slippage/side/leg | CSP net P&L | Spread net P&L "
+                     "| Gap (CSP − spread) | Winner | CSP cost | "
+                     "Spread cost |")
+        lines.append("|-------------------|-------------|----------------"
+                     "|--------------------|--------|----------|"
+                     "-------------|")
+        for level in res["levels"]:
+            lines.append(_structure_cost_level_md(level, res))
+        lines.append("")
+        gross = {"csp": "CSP", "spread": "spread",
+                 "tie": "neither (tie)"}[res["gross_winner"]]
+        flip = res["flip_slippage"]
+        if flip is None:
+            lines.append(
+                f"Reading for {ticker}: gross winner {gross}; no flip — "
+                "costs alone never reverse the ranking on these trades "
+                "(the gross leader's cost slope is not steeper).")
+        else:
+            lines.append(
+                f"Reading for {ticker}: gross winner {gross}; the "
+                f"ranking flips at {flip:.1%} slippage per side per "
+                "leg — below that the gross winner still leads net, "
+                "above it the other structure does.")
+        if res["yardstick"] is not None:
+            y = res["yardstick"]
+            yw = {"csp": "CSP", "spread": "spread",
+                  "tie": "tie"}[y["winner"]]
+            lines.append(
+                f"At the {y['slippage_pct']:.1%} yardstick: CSP "
+                f"${y['csp_net_total_pnl']:+,.2f} vs spread "
+                f"${y['spread_net_total_pnl']:+,.2f} — {yw} leads by "
+                f"${abs(y['gap_csp_minus_spread']):,.2f} per contract. "
+                "Capital at risk still differs by construction; "
+                "compare the dollar columns and avg max loss, not "
+                "return-on-risk percentages.")
+        lines.append("")
+    lines.append("## How to read this")
+    lines.append("")
+    lines.append("- The spread's cost column grows faster than the "
+                 "CSP's because it crosses two spreads and pays two "
+                 "commissions per side — that asymmetry, not the "
+                 "strategy, is what a flip measures.")
+    lines.append("- A flip far above the yardstick means the gross "
+                 "ranking is cost-robust; a flip below it means the "
+                 "gross winner only wins at fills better than the "
+                 "live gate guarantees.")
+    lines.append("- Net winner is still not a recommendation: the "
+                 "spread risks width minus credit, the CSP roughly "
+                 "the strike. Which trade-off to run is the owner's "
+                 "call, and this mode changes no live gate.")
     lines.append("")
     lines.append("## Assumptions & limitations")
     lines.append("")

@@ -715,6 +715,36 @@ should be read as a mid-fill ceiling, and the cost row nearest 5% is
 the honest planning number. Descriptive only — it changes no live
 gate, and tightening the spread gate is the owner's call.
 
+## CSP vs spread, net of costs (v30)
+
+v20 compared the structures gross and v29 priced costs on the CSP
+alone; neither says whether the v20 winner still wins once fills
+cost money — and the toll is not the same. A CSP crosses one bid-ask
+spread and pays one commission per side; a bull put spread crosses
+two (each leg charged slippage on its own gross value, not on the
+net credit) and pays two commissions per side. `python backtest.py
+--structure-cost-compare --all` re-prices the same v20 trades under
+the v29 grid, charged per leg, and reports the net winner at each
+level, each structure's breakeven slippage, the winner at the 5%
+live-gate yardstick, and the flip slippage — the exact level where
+the gross ranking reverses, solved in closed form since both net
+P&Ls are linear in slippage.
+
+On the 2026-12-15 two-year smoke run, the CSP led gross on 12 of 15
+tickers and the spread on 3 (AAPL, META, NFLX). At the 5% yardstick
+the CSP led on 14 of 15: AAPL's spread lead flipped at 2.5%
+slippage per side per leg and META's at 4.2% — both below the worst
+fill the live gate allows — while NFLX's spread lead survived to an
+11.0% flip. Read that with the mode's deliberate pessimism in mind:
+it charges leg-by-leg crossing, while real multi-leg orders often
+price nearer the net mid, and liquid names fill inside the spread.
+What it establishes is narrower and still useful: a gross spread
+lead built on small net credits is fragile to fill quality in a way
+a gross CSP lead is not, because the spread pays the toll twice.
+Descriptive only — it picks no structure and changes no live gate;
+capital at risk still differs by construction, and which trade-off
+to run is the owner's call.
+
 ## Roadmap
 
 - v2: ✅ bull-put-spread signals (shipped 2026-10-10); ✅ model-based
@@ -940,6 +970,17 @@ gate, and tightening the spread gate is the owner's call.
   gate allows, 4 have no breakeven (gross P&L already negative), SPY
   breaks even at 1.5% — repo P&L numbers are mid-fill ceilings.
   Descriptive only; no live gate changes.)
+- v30: ✅ cost-adjusted structure head-to-head (shipped 2026-12-15:
+  `python backtest.py --structure-cost-compare --all` re-prices v20's
+  CSP-vs-spread trades under the v29 cost grid charged per leg — the
+  spread crosses two bid-ask spreads and pays two commissions per
+  side, on gross leg values the simulator now records — and solves
+  each structure's breakeven plus the exact flip slippage where the
+  gross ranking reverses. Two-year smoke: CSP led gross 12/15, spread
+  3/15; at the 5% yardstick CSP led 14/15 (AAPL flipped at 2.5%,
+  META at 4.2%, NFLX's spread lead held to 11.0%). Leg-by-leg
+  crossing is deliberately pessimistic vs real multi-leg pricing.
+  Descriptive only; it picks no structure.)
 - Later, only with explicit approval at each stage: paper-trading broker
   integration. **Live auto-trading is never in scope without the owner's
   explicit go-ahead.**
