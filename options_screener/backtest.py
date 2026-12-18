@@ -125,7 +125,7 @@ def simulate_trade(prices, entry_day, dte, sigma, cfg, exits=None,
 
 
 def _run_simulation(prices, cfg, exits=None, earnings_gate=None,
-                    start_day=None, target_delta=None):
+                    start_day=None, target_delta=None, entry_dte=None):
     """Shared simulation loop. Returns (trades, skipped_entries).
 
     `earnings_gate`, when given, is a callable (entry_day, dte) -> an
@@ -143,11 +143,12 @@ def _run_simulation(prices, cfg, exits=None, earnings_gate=None,
 
     `target_delta` overrides cfg["strategy"]["target_delta"] for every
     trade in the run (v25 delta sweep); the caller's cfg dict is never
-    mutated.
+    mutated. `entry_dte` likewise overrides cfg["backtest"]["entry_dte"]
+    for every trade (v31 DTE sweep).
     """
     bt = cfg["backtest"]
-    dte = bt.get("entry_dte") or (cfg["strategy"]["dte_min"]
-                                  + cfg["strategy"]["dte_max"]) // 2
+    dte = entry_dte or bt.get("entry_dte") or (
+        cfg["strategy"]["dte_min"] + cfg["strategy"]["dte_max"]) // 2
     window, interval = bt["iv_window"], bt["entry_interval_days"]
     n = len(prices)
 
@@ -170,7 +171,8 @@ def _run_simulation(prices, cfg, exits=None, earnings_gate=None,
     return trades, skipped
 
 
-def simulate(prices, cfg, exits=None, start_day=None, target_delta=None):
+def simulate(prices, cfg, exits=None, start_day=None, target_delta=None,
+             entry_dte=None):
     """Run the strategy over a price series. Returns a list of trade dicts.
 
     Entries are attempted every `entry_interval_days` trading days (one
@@ -181,11 +183,14 @@ def simulate(prices, cfg, exits=None, start_day=None, target_delta=None):
     day with trailing history for the IV proxy); the v16 regime filter
     passes its warmup day so plain and filtered runs share one universe.
     `target_delta` overrides cfg["strategy"]["target_delta"] (v25 delta
-    sweep), without mutating cfg.
+    sweep), without mutating cfg. `entry_dte` overrides
+    cfg["backtest"]["entry_dte"] (v31 DTE sweep), also without
+    mutating cfg.
     """
     trades, _ = _run_simulation(prices, cfg, exits=exits,
                                 start_day=start_day,
-                                target_delta=target_delta)
+                                target_delta=target_delta,
+                                entry_dte=entry_dte)
     return trades
 
 
@@ -4398,6 +4403,290 @@ def render_structure_cost_markdown(payload):
                  "spread risks width minus credit, the CSP roughly "
                  "the strike. Which trade-off to run is the owner's "
                  "call, and this mode changes no live gate.")
+    lines.append("")
+    lines.append("## Assumptions & limitations")
+    lines.append("")
+    for a in payload["assumptions"]:
+        lines.append(f"- {a}")
+    lines.append("")
+    lines.append("_Educational research tool, not financial advice. "
+                 "Options involve substantial risk of loss; "
+                 "paper-trade before risking capital._")
+    lines.append("")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Entry-DTE sensitivity sweep (v31)
+#
+# The live screener accepts expiries 30-45 DTE and the backtester enters
+# at a fixed 35, but that band has never been tested the way the exit
+# rules (v5) and the delta target (v25) have. Entry DTE changes three
+# things at once, and the report shows all three because ranking on
+# total P&L alone would mislead:
+#   1. Premium: a longer-dated ~30-delta put collects more premium.
+#   2. Time in trade: the 21-DTE manage rule means a 30-DTE entry is
+#      force-managed after ~9 trading days, a 45-DTE entry after ~24
+#      (unless the 50% profit target fires first), so longer entries
+#      run fewer trades and tie cash-secured capital up longer.
+#   3. Capital efficiency: total P&L per unit of capital-time. Each
+#      trade occupies strike x 100 of cash for days_held trading days;
+#      annualized return on capital divides total P&L by those
+#      capital-days (252 trading days per year). A DTE can win on
+#      total P&L only by occupying capital longer -- the efficiency
+#      column is what exposes that.
+# Entry days shift across DTEs because exit timing differs (same caveat
+# as v7/v25), so trade counts differ by construction here, not by
+# accident: that difference IS part of the DTE effect.
+#
+# Honest limits: DTEs at or below the manage-DTE exit are rejected --
+# the time exit would fire on the first mark, so the row would measure
+# the exit rule, not the entry. The flat-IV model also prices every
+# expiry at the same IV proxy, so it cannot see a real term structure
+# (v24 measures that live); if front expiries are systematically richer
+# in the market, this sweep understates the short end. Descriptive
+# only -- it never changes the live 30-45 band or the 35 default.
+#
+# Model-based like the rest of the backtester: Black-Scholes premiums
+# against the trailing-realized-vol IV proxy, no commissions/slippage.
+# Signals only -- never places orders, holds no broker credentials.
+# ---------------------------------------------------------------------------
+
+DEFAULT_DTE_GRID = {
+    "dtes": [30, 35, 40, 45],
+}
+
+TRADING_DAYS_PER_YEAR = 252
+
+
+def dte_key(entry_dte):
+    """Human + JSON-friendly key for one entry DTE."""
+    return f"dte={int(entry_dte)}"
+
+
+def default_entry_dte(cfg):
+    """The backtester's configured entry DTE (mid-band if unset)."""
+    bt = cfg["backtest"]
+    return bt.get("entry_dte") or (cfg["strategy"]["dte_min"]
+                                   + cfg["strategy"]["dte_max"]) // 2
+
+
+def default_dte_key(cfg):
+    """The DTE key matching the config's current entry DTE."""
+    return dte_key(default_entry_dte(cfg))
+
+
+def capital_efficiency(trades):
+    """P&L per unit of cash-secured capital-time for a trade list.
+
+    Returns {"capital_days": ..., "annualized_return_on_capital": ...}.
+    Capital per trade is strike x 100 (the cash a CSP sets aside),
+    occupied for days_held trading days. Annualizing divides total P&L
+    by capital-days / 252. None when no capital was ever occupied --
+    never a fake zero.
+    """
+    capital_days = sum(t["strike"] * 100 * t["days_held"] for t in trades)
+    if capital_days <= 0:
+        return {"capital_days": 0.0,
+                "annualized_return_on_capital": None}
+    total = sum(t["pnl_per_contract"] for t in trades)
+    return {
+        "capital_days": round(capital_days, 2),
+        "annualized_return_on_capital": round(
+            total / (capital_days / TRADING_DAYS_PER_YEAR), 4),
+    }
+
+
+def sweep_dtes(prices, cfg, dtes):
+    """Run the simulation once per entry DTE in `dtes`.
+
+    Returns {dte_key: {"trades", "summary", "entry_dte", "efficiency"}}.
+    Raises ValueError for a DTE at or below the manage-DTE exit: the
+    time exit would fire on the first mark, so that row would measure
+    the exit rule, not the entry. The config is never mutated; delta,
+    IV proxy and exit rules are identical across DTEs.
+    """
+    manage_dte = cfg["exits"]["manage_dte"]
+    out = {}
+    for d in dtes:
+        d = int(d)
+        if d <= manage_dte:
+            raise ValueError(
+                f"entry DTE {d} is at or below the manage-DTE exit "
+                f"({manage_dte}); the time exit would fire on the "
+                f"first mark, so the row would measure the exit "
+                f"rule, not the entry")
+        trades = simulate(prices, cfg, entry_dte=d)
+        out[dte_key(d)] = {
+            "trades": trades,
+            "summary": summarize(trades),
+            "entry_dte": d,
+            "efficiency": capital_efficiency(trades),
+        }
+    return out
+
+
+def rank_dte_sweep(sweep_results, default_key):
+    """Rank entry DTEs by total P&L, flagging the config default.
+
+    Rows also carry `efficiency_rank` (by annualized return on
+    capital, None-efficiency rows last) so a DTE that wins on total
+    P&L only by occupying capital longer is visible as such, plus
+    `delta_vs_default` and the assigned count.
+    """
+    default_total = sweep_results[default_key]["summary"]["total_pnl"]
+    rows = []
+    for key, res in sweep_results.items():
+        s = res["summary"]
+        rows.append({
+            "key": key,
+            "entry_dte": res["entry_dte"],
+            "summary": s,
+            "efficiency": res["efficiency"],
+            "assigned": sum(1 for t in res["trades"] if t["assigned"]),
+            "is_default": key == default_key,
+            "delta_vs_default": round(s["total_pnl"] - default_total, 2),
+        })
+    by_efficiency = sorted(
+        rows,
+        key=lambda r: (r["efficiency"]["annualized_return_on_capital"]
+                       is not None,
+                       r["efficiency"]["annualized_return_on_capital"]
+                       or 0.0),
+        reverse=True)
+    for i, r in enumerate(by_efficiency, 1):
+        r["efficiency_rank"] = i
+    rows.sort(key=lambda r: r["summary"]["total_pnl"], reverse=True)
+    for i, r in enumerate(rows, 1):
+        r["rank"] = i
+    return rows
+
+
+def build_dte_sweep_payload(sweeps, cfg, dtes):
+    """sweeps: {ticker: ranked rows} -> JSON-serializable report payload."""
+    return {
+        "mode": "entry-DTE sensitivity sweep",
+        "dtes": [int(d) for d in dtes],
+        "strategy": "cash-secured puts, "
+                    f"{cfg['strategy']['target_delta']:.2f} delta",
+        "assumptions": ASSUMPTIONS + [
+            "Sweep varies ONLY the entry DTE; delta target, IV proxy "
+            "and exit rules (50% profit / manage-DTE / loss multiple) "
+            "are identical across DTEs.",
+            "A longer entry collects more premium but is managed "
+            "later, so it runs fewer trades and occupies "
+            "cash-secured capital (strike x 100) for more trading "
+            "days. Read annualized return on capital (total P&L per "
+            "capital-day, 252 trading days/year) next to total P&L: "
+            "a DTE that wins on P&L only by occupying capital longer "
+            "loses on efficiency.",
+            "Trade counts differ across DTEs by construction -- "
+            "exit timing sets the next entry -- and that difference "
+            "is part of the DTE effect, not noise to normalize away.",
+            "The model prices every expiry at the SAME flat IV proxy, "
+            "so it cannot see a real IV term structure (v24 measures "
+            "that live). If front expiries are systematically richer "
+            "in the market, this sweep understates the short end.",
+            "Rankings describe the model on this period, not "
+            "expected returns; use them to check robustness (default "
+            "near the top on both rankings, smooth neighbors), not "
+            "to pick a 'winner'.",
+        ],
+        "tickers": sweeps,
+    }
+
+
+def _dte_row_md(row):
+    s = row["summary"]
+    mark = " ★ default" if row["is_default"] else ""
+    assigned = (f"{row['assigned']}/{s['trades']}"
+                if s["trades"] else "—")
+    eff = row["efficiency"]["annualized_return_on_capital"]
+    eff_cell = f"{eff:+.2%}" if eff is not None else "—"
+    if s["trades"] == 0:
+        return (f"| {row['rank']} | `{row['key']}`{mark} | 0 | — | — |"
+                f" — | — | — | {eff_cell} | — | — | {assigned} |")
+    return (f"| {row['rank']} | `{row['key']}`{mark} | {s['trades']} | "
+            f"{s['win_rate']:.1%} | ${s['total_pnl']:+,.2f} | "
+            f"${row['delta_vs_default']:+,.2f} | "
+            f"{s['avg_return_on_risk']:+.2%} | {s['avg_days_held']:.0f} | "
+            f"{eff_cell} (#{row['efficiency_rank']}) | "
+            f"${s['worst_trade']:+,.2f} | ${s['max_drawdown']:,.2f} | "
+            f"{assigned} |")
+
+
+def render_dte_sweep_markdown(payload):
+    """Human-readable entry-DTE sweep report."""
+    lines = ["# Options Screener — Entry-DTE Sensitivity Sweep "
+             "(research only)",
+             "",
+             "> **Model-based simulation.** Premiums are priced with "
+             "Black-Scholes against an IV proxy (trailing realized "
+             "vol x 1.15) — this is NOT historical option-chain "
+             "data. The sweep answers one question: is the "
+             "backtester's fixed entry DTE (inside the live 30–45 "
+             "band) robust, or does performance hinge on where in "
+             "the band entries land? A longer entry collects more "
+             "premium but occupies cash-secured capital longer — "
+             "read annualized return on capital next to total P&L.",
+             "",
+             f"**Strategy:** {payload['strategy']}",
+             "**Entry DTEs swept:** "
+             + ", ".join(str(d) for d in payload["dtes"]) + ".",
+             ""]
+    for ticker, rows in payload["tickers"].items():
+        lines.append(f"## {ticker}")
+        lines.append("")
+        lines.append("| Rank | Entry DTE | Trades | Win rate | "
+                     "Total P&L | Δ vs default | Avg RoR | "
+                     "Avg days | Ann. return on capital | Worst | "
+                     "Max DD | Assigned |")
+        lines.append("|------|-----------|--------|----------|"
+                     "-----------|--------------|---------|----------|"
+                     "------------------------|-------|--------|"
+                     "----------|")
+        for row in rows:
+            lines.append(_dte_row_md(row))
+        best = rows[0]
+        default = next(r for r in rows if r["is_default"])
+        eff_best = min(rows, key=lambda r: r["efficiency_rank"])
+        lines.append("")
+        lines.append(
+            f"Best total P&L: `{best['key']}` at "
+            f"${best['summary']['total_pnl']:+,.2f} "
+            f"({best['summary']['trades']} trades). "
+            f"Best capital efficiency: `{eff_best['key']}`"
+            + (f" at {eff_best['efficiency']['annualized_return_on_capital']:+.2%} "
+               f"annualized on capital-days. "
+               if eff_best["efficiency"]["annualized_return_on_capital"]
+               is not None else " (no capital occupied). ")
+            + f"Default (`{default['key']}`) ranks "
+              f"#{default['rank']} of {len(rows)} on total P&L "
+              f"(${default['summary']['total_pnl']:+,.2f}) and "
+              f"#{default['efficiency_rank']} on efficiency.")
+        lines.append("")
+    lines.append("## How to read this")
+    lines.append("")
+    lines.append("- Default near the top on BOTH rankings with smooth "
+                 "neighbors → the fixed entry DTE is robust, not "
+                 "overfit to one expiry.")
+    lines.append("- A longer DTE winning on total P&L but losing on "
+                 "annualized return on capital bought its P&L with "
+                 "capital-time: fewer, longer trades. A shorter DTE "
+                 "winning on efficiency but losing on total P&L "
+                 "recycled capital faster but collected less per "
+                 "cycle — and pays the bid-ask spread more often, "
+                 "which this gross model does not charge (v29 "
+                 "prices that).")
+    lines.append("- Avg days held shows the manage-DTE rule at work: "
+                 "entries are force-managed at the manage DTE "
+                 "unless the profit target fires first, so days "
+                 "held grows with entry DTE but by less than the "
+                 "DTE gap.")
+    lines.append("- The flat-IV model cannot see a real term "
+                 "structure; if front expiries trade richer (v24 "
+                 "measures the live slope), the short end here is "
+                 "the model's floor, not the market's.")
     lines.append("")
     lines.append("## Assumptions & limitations")
     lines.append("")

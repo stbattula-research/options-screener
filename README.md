@@ -981,6 +981,21 @@ to run is the owner's call.
   META at 4.2%, NFLX's spread lead held to 11.0%). Leg-by-leg
   crossing is deliberately pessimistic vs real multi-leg pricing.
   Descriptive only; it picks no structure.)
+- v31: ✅ entry-DTE sensitivity sweep (shipped 2026-12-18:
+  `python backtest.py --dte-sweep --all` re-runs the CSP simulation
+  once per entry DTE across the live 30–45 band (30/35/40/45),
+  ranked by total P&L and by annualized return on cash-secured
+  capital-days, config default 35 flagged — the exit rules (v5) and
+  delta target (v25) had robustness checks, the entry DTE did not.
+  Two-year smoke (15 tickers): the P&L and efficiency rankings
+  agreed completely on every ticker (one position at a time means
+  capital-days barely move across DTEs, so longer-DTE wins are not
+  just capital occupation), the long end won most often (45 best on
+  7, 40 on 4, 30 on 3, 35 on 1), and the 35 default ranked last on
+  5 of 15 — not robust on this period. DTEs at/below the 21-DTE
+  manage exit are rejected (the time exit would fire on the first
+  mark). Descriptive only; the live 30–45 band and 35 default are
+  unchanged, and any change is the owner's call.)
 - Later, only with explicit approval at each stage: paper-trading broker
   integration. **Live auto-trading is never in scope without the owner's
   explicit go-ahead.**

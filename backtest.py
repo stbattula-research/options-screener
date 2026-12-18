@@ -66,6 +66,12 @@ Usage:
     crosses two bid-ask spreads and pays two commissions per side),
     and solves the exact flip slippage where the gross ranking
     reverses. Descriptive only — it picks no structure.
+    --dte-sweep runs the v31 entry-DTE sensitivity sweep: one CSP
+    simulation per entry DTE in dte_sweep: (30-45, the live band),
+    ranked by model total P&L and by annualized return on
+    cash-secured capital-days, with the config default (35) flagged.
+    A longer entry collects more premium but occupies capital longer
+    and runs fewer trades. Descriptive only — it changes no live band.
 """
 
 import argparse
@@ -78,6 +84,7 @@ import yaml
 
 from options_screener.backtest import (DEFAULT_COST_SWEEP,
                                        DEFAULT_DELTA_GRID,
+                                       DEFAULT_DTE_GRID,
                                        DEFAULT_REGIME_FILTER,
                                        DEFAULT_SPREAD_BACKTEST,
                                        DEFAULT_SPREAD_WIDTH_SWEEP,
@@ -88,6 +95,7 @@ from options_screener.backtest import (DEFAULT_COST_SWEEP,
                                        build_delta_compare_multiwindow_payload,
                                        build_delta_compare_payload,
                                        build_delta_sweep_payload,
+                                       build_dte_sweep_payload,
                                        build_earnings_payload,
                                        build_regime_compare_payload,
                                        build_regime_filter_multiwindow_payload,
@@ -104,8 +112,10 @@ from options_screener.backtest import (DEFAULT_COST_SWEEP,
                                        compare_regime_filter,
                                        compare_regime_splits,
                                        compare_structures,
-                                       default_delta_key, default_sweep_key,
-                                       rank_delta_sweep, rank_sweep,
+                                       default_delta_key, default_dte_key,
+                                       default_sweep_key,
+                                       rank_delta_sweep, rank_dte_sweep,
+                                       rank_sweep,
                                        parse_delta_windows,
                                        parse_regime_windows,
                                        render_backtest_markdown,
@@ -113,6 +123,7 @@ from options_screener.backtest import (DEFAULT_COST_SWEEP,
                                        render_delta_compare_markdown,
                                        render_delta_compare_multiwindow_markdown,
                                        render_delta_sweep_markdown,
+                                       render_dte_sweep_markdown,
                                        render_earnings_markdown,
                                        render_regime_compare_markdown,
                                        render_regime_filter_markdown,
@@ -133,7 +144,8 @@ from options_screener.backtest import (DEFAULT_COST_SWEEP,
                                        split_by_iv_regime,
                                        summarize, summarize_spreads,
                                        sweep_costs, sweep_structure_costs,
-                                       sweep_deltas, sweep_exit_rules,
+                                       sweep_deltas, sweep_dtes,
+                                       sweep_exit_rules,
                                        sweep_skew_spreads,
                                        sweep_width_spreads)
 from options_screener.data import (DataError, get_closes,
@@ -246,7 +258,7 @@ def backtest_ticker(ticker, cfg, years, sweep=False, regimes=False,
                     regime_filter=False, offset_years=0,
                     structure_compare=False, delta_sweep=False,
                     delta_compare=False, cost_sweep=False,
-                    structure_cost_compare=False):
+                    structure_cost_compare=False, dte_sweep=False):
     if structure_cost_compare:
         closes = get_closes(ticker, period=f"{years}y")
         sc = cfg.get("structure_compare") or DEFAULT_STRUCTURE_COMPARE
@@ -335,6 +347,10 @@ def backtest_ticker(ticker, cfg, years, sweep=False, regimes=False,
                    DEFAULT_COST_SWEEP["slippage_pcts"]),
             cs.get("commission_per_contract",
                    DEFAULT_COST_SWEEP["commission_per_contract"]))
+    if dte_sweep:
+        grid = cfg.get("dte_sweep") or DEFAULT_DTE_GRID
+        results = sweep_dtes(closes, cfg, grid["dtes"])
+        return rank_dte_sweep(results, default_dte_key(cfg))
     if delta_sweep or delta_compare:
         grid = cfg.get("delta_sweep") or DEFAULT_DELTA_GRID
         results = sweep_deltas(closes, cfg, grid["deltas"])
@@ -394,6 +410,12 @@ def main() -> int:
                          "default ranks on each ticker (v26; descriptive "
                          "only — ranks and gaps are compared, never "
                          "absolute P&L across tickers)")
+    ap.add_argument("--dte-sweep", action="store_true",
+                    help="run the entry-DTE sensitivity sweep instead of "
+                         "the plain backtest (grid from dte_sweep: in "
+                         "config; v31). Ranked by total P&L and by "
+                         "annualized return on capital-days; "
+                         "descriptive only")
     ap.add_argument("--cost-sweep", action="store_true",
                     help="run the v29 transaction-cost sensitivity "
                          "instead of the plain backtest (grid from "
@@ -626,7 +648,8 @@ def main() -> int:
                                   delta_compare=args.delta_compare,
                                   cost_sweep=args.cost_sweep,
                                   structure_cost_compare=(
-                                      args.structure_cost_compare))
+                                      args.structure_cost_compare),
+                                  dte_sweep=args.dte_sweep)
             results[ticker] = res
             if args.structure_cost_compare:
                 flip = res["flip_slippage"]
@@ -748,6 +771,20 @@ def main() -> int:
                 print(f"[{ticker}] breakeven slippage {be_txt}/side; "
                       f"net P&L at {worst['slippage_pct']:.0%} "
                       f"${worst['summary']['total_pnl']:+,.2f}")
+            elif args.dte_sweep:
+                best = res[0]
+                default = next(r for r in res if r["is_default"])
+                eff_best = min(res, key=lambda r: r["efficiency_rank"])
+                eff = eff_best["efficiency"][
+                    "annualized_return_on_capital"]
+                eff_txt = f"{eff:+.2%}" if eff is not None else "—"
+                print(f"[{ticker}] best {best['key']} "
+                      f"${best['summary']['total_pnl']:+,.2f} "
+                      f"({best['summary']['trades']} trades); best "
+                      f"efficiency {eff_best['key']} {eff_txt} "
+                      f"annualized; default ranks "
+                      f"#{default['rank']}/{len(res)} on P&L, "
+                      f"#{default['efficiency_rank']} on efficiency")
             elif args.delta_sweep:
                 best = res[0]
                 default = next(r for r in res if r["is_default"])
@@ -920,6 +957,12 @@ def main() -> int:
         md_path, json_path = write_reports(payload, args.out_dir,
                                            "backtest-cost-sweep",
                                            render_cost_sweep_markdown)
+    elif args.dte_sweep:
+        grid = cfg.get("dte_sweep") or DEFAULT_DTE_GRID
+        payload = build_dte_sweep_payload(results, cfg, grid["dtes"])
+        md_path, json_path = write_reports(
+            payload, args.out_dir, "backtest-dte-sweep",
+            render_dte_sweep_markdown)
     elif args.delta_sweep:
         grid = cfg.get("delta_sweep") or DEFAULT_DELTA_GRID
         payload = build_delta_sweep_payload(results, cfg, grid["deltas"])

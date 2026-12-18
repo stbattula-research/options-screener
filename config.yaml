@@ -253,3 +253,16 @@ paper:
 cost_sweep:
   slippage_pcts: [0.0, 0.05, 0.10, 0.15, 0.20]
   commission_per_contract: 0.65
+
+# v31 entry-DTE sensitivity sweep: re-runs the CSP simulation once per
+# entry DTE across the live 30-45 band to check whether the backtester's
+# fixed 35-DTE entry is robust or overfit. A longer entry collects more
+# premium but is managed later (21-DTE exit), runs fewer trades and
+# occupies cash-secured capital longer — the report ranks by total P&L
+# AND by annualized return on capital-days, so a DTE that wins only by
+# occupying capital longer is visible. DTEs at/below exits.manage_dte
+# are rejected (the time exit would fire on the first mark). Grid is
+# intentionally coarse — a robustness check, not an optimizer.
+# Run: python backtest.py --dte-sweep --all
+dte_sweep:
+  dtes: [30, 35, 40, 45]
