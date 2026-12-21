@@ -4562,9 +4562,32 @@ def rank_dte_sweep(sweep_results, default_key):
     return rows
 
 
-def build_dte_sweep_payload(sweeps, cfg, dtes):
-    """sweeps: {ticker: ranked rows} -> JSON-serializable report payload."""
-    return {
+def build_dte_sweep_payload(sweeps, cfg, dtes, window=None):
+    """sweeps: {ticker: ranked rows} -> JSON-serializable report payload.
+
+    `window` is the optional {"start", "end", "years", "offset_years"}
+    dict of a v32 re-test window; when present the payload records it
+    and the re-test assumption replaces the "re-test before trusting"
+    line, since this run IS that re-test (the v27 pattern, applied to
+    the v31 entry-DTE sweep).
+    """
+    retest_note = (
+        "Re-test the sweep on a different window before trusting any "
+        "pattern here -- the v31 reading (the long end winning most "
+        "often, the 35 default last on a third of tickers) is one "
+        "period's result, not a rule."
+    )
+    if window is not None:
+        retest_note = (
+            f"This run IS that re-test: the same grid, same rule, on "
+            f"the {window['years']}-year window {window['start']} to "
+            f"{window['end']}, ending {window['offset_years']} year(s) "
+            "ago. Compare its rankings against the v31 sweep on the "
+            "recent window before trusting either -- one period "
+            "agreeing is still not a rule, and the flat-IV model "
+            "still cannot see term structure in either window."
+        )
+    payload = {
         "mode": "entry-DTE sensitivity sweep",
         "dtes": [int(d) for d in dtes],
         "strategy": "cash-secured puts, "
@@ -4590,10 +4613,13 @@ def build_dte_sweep_payload(sweeps, cfg, dtes):
             "Rankings describe the model on this period, not "
             "expected returns; use them to check robustness (default "
             "near the top on both rankings, smooth neighbors), not "
-            "to pick a 'winner'.",
+            "to pick a 'winner'. " + retest_note,
         ],
         "tickers": sweeps,
     }
+    if window is not None:
+        payload["window"] = window
+    return payload
 
 
 def _dte_row_md(row):
@@ -4634,6 +4660,14 @@ def render_dte_sweep_markdown(payload):
              "**Entry DTEs swept:** "
              + ", ".join(str(d) for d in payload["dtes"]) + ".",
              ""]
+    if payload.get("window"):
+        w = payload["window"]
+        lines.append(f"**Window:** {w['start']} to {w['end']} -- a "
+                     f"{w['years']}-year window ending "
+                     f"{w['offset_years']} year(s) ago. Same grid, same "
+                     "rule as the v31 sweep on the recent window: "
+                     "this is the re-test, not a new rule.")
+        lines.append("")
     for ticker, rows in payload["tickers"].items():
         lines.append(f"## {ticker}")
         lines.append("")

@@ -72,6 +72,9 @@ Usage:
     cash-secured capital-days, with the config default (35) flagged.
     A longer entry collects more premium but occupies capital longer
     and runs fewer trades. Descriptive only — it changes no live band.
+    --offset-years N (with --dte-sweep) re-runs that same sweep on an
+    earlier window: the N-year window ending N calendar years ago
+    (v32 re-test of the v31 pattern on a different period).
 """
 
 import argparse
@@ -250,6 +253,25 @@ def backtest_delta_compare_multiwindow(ticker, cfg, years, offsets):
                                "end": w_end.isoformat(),
                                "years": years, "offset_years": off}}
     return out, errors
+
+
+def backtest_dte_sweep_window(ticker, cfg, years, offset_years):
+    """Run the v31 entry-DTE sweep on an earlier window for one ticker.
+
+    The v32 re-test of the v31 sweep: fetches the `years`-long window
+    ending `offset_years` calendar years ago (get_closes_window, the
+    same calendar-span carving v17/v27 use) and runs the same sweep
+    on it. Returns (ranked_rows, window_dict). The window is the same
+    calendar span for every ticker, so the caller keeps the first
+    one for the report.
+    """
+    closes, w_start, w_end = get_closes_window(ticker, years, offset_years)
+    grid = cfg.get("dte_sweep") or DEFAULT_DTE_GRID
+    results = sweep_dtes(closes, cfg, grid["dtes"])
+    ranked = rank_dte_sweep(results, default_dte_key(cfg))
+    window = {"start": w_start.isoformat(), "end": w_end.isoformat(),
+              "years": years, "offset_years": offset_years}
+    return ranked, window
 
 
 def backtest_ticker(ticker, cfg, years, sweep=False, regimes=False,
@@ -450,12 +472,13 @@ def main() -> int:
                          "filtered P&L side by side over the same warmup "
                          "start, with skipped counts and trade share.")
     ap.add_argument("--offset-years", type=int, default=0,
-                    help="with --regime-filter or --delta-compare: re-test "
-                         "on an earlier window — the --years-long window "
-                         "ending this many calendar years ago (v17 for the "
-                         "regime filter, v27 for the delta comparison: the "
-                         "re-test v26 asked for, same rule, different "
-                         "period). Must be >= 0.")
+                    help="with --regime-filter, --delta-compare or "
+                         "--dte-sweep: re-test on an earlier window — "
+                         "the --years-long window ending this many "
+                         "calendar years ago (v17 for the regime filter, "
+                         "v27 for the delta comparison, v32 for the "
+                         "entry-DTE sweep: same rule, different period). "
+                         "Must be >= 0.")
     ap.add_argument("--regime-windows", default=None, metavar="0,2,4",
                     help="with --regime-filter only: run the filter on "
                          "several non-overlapping windows at once — "
@@ -519,9 +542,10 @@ def main() -> int:
                  "combined; run one comparison at a time")
 
     if args.offset_years and not (args.regime_filter
-                                 or args.delta_compare):
-        ap.error("--offset-years only applies with --regime-filter or "
-                 "--delta-compare")
+                                 or args.delta_compare
+                                 or args.dte_sweep):
+        ap.error("--offset-years only applies with --regime-filter, "
+                 "--delta-compare or --dte-sweep")
     if args.offset_years < 0:
         ap.error("--offset-years must be >= 0")
     if args.regime_windows is not None and not args.regime_filter:
@@ -634,6 +658,22 @@ def main() -> int:
                       f"#{row['default_rank']}/{row['deltas_ranked']} "
                       f"(${row['default_total_pnl']:+,.2f}), P&L gap {gap}"
                       + (" (thin)" if row["thin"] else ""))
+                continue
+            if args.dte_sweep and args.offset_years:
+                res, window = backtest_dte_sweep_window(
+                    ticker, cfg, args.years, args.offset_years)
+                results[ticker] = res
+                windows[ticker] = window
+                best = res[0]
+                default = next(r for r in res if r["is_default"])
+                eff_best = min(res, key=lambda r: r["efficiency_rank"])
+                print(f"[{ticker}] window {window['start']} to "
+                      f"{window['end']}: best {best['key']} "
+                      f"${best['summary']['total_pnl']:+,.2f} "
+                      f"({best['summary']['trades']} trades); best "
+                      f"efficiency {eff_best['key']}; default ranks "
+                      f"#{default['rank']}/{len(res)} on P&L, "
+                      f"#{default['efficiency_rank']} on efficiency")
                 continue
             res = backtest_ticker(ticker, cfg, args.years, sweep=args.sweep,
                                   regimes=args.regimes or args.regime_compare,
@@ -959,7 +999,12 @@ def main() -> int:
                                            render_cost_sweep_markdown)
     elif args.dte_sweep:
         grid = cfg.get("dte_sweep") or DEFAULT_DTE_GRID
-        payload = build_dte_sweep_payload(results, cfg, grid["dtes"])
+        # every ticker shares the same window (same trading calendar),
+        # so take the first recorded one; a run with no window ran on
+        # the recent period, which the payload renders as before
+        window = next(iter(windows.values()), None) if windows else None
+        payload = build_dte_sweep_payload(results, cfg, grid["dtes"],
+                                          window=window)
         md_path, json_path = write_reports(
             payload, args.out_dir, "backtest-dte-sweep",
             render_dte_sweep_markdown)

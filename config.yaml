@@ -264,5 +264,6 @@ cost_sweep:
 # are rejected (the time exit would fire on the first mark). Grid is
 # intentionally coarse — a robustness check, not an optimizer.
 # Run: python backtest.py --dte-sweep --all
+# Re-test on an earlier window (v32): add --years 2 --offset-years 2
 dte_sweep:
   dtes: [30, 35, 40, 45]

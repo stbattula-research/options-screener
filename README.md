@@ -996,6 +996,19 @@ to run is the owner's call.
   manage exit are rejected (the time exit would fire on the first
   mark). Descriptive only; the live 30–45 band and 35 default are
   unchanged, and any change is the owner's call.)
+- v32: ✅ entry-DTE sweep re-test on an earlier window (shipped
+  2026-12-21: `python backtest.py --dte-sweep --all --years 2
+  --offset-years 2` re-runs the v31 sweep on the 2-year window ending
+  2 years ago — the v27 move for v31, same grid, same rule, different
+  period; the report records the window and says plainly that this
+  run IS the re-test. Earlier-window smoke (2022-12-23 to 2024-12-20,
+  15 tickers): the v31 long-end pattern did NOT repeat cleanly — best
+  was 45 on 6 tickers, the 35 default on 5, 30 on 4, 40 on none; the
+  default ranked #1 on 5 and last on 5, and P&L vs efficiency
+  rankings fully agreed on only 11 of 15 (v31: all 15). Two windows,
+  two different answers: the entry DTE inside the band looks
+  period-dependent, not robust — descriptive only, live band and 35
+  default unchanged, any change is the owner's call.)
 - Later, only with explicit approval at each stage: paper-trading broker
   integration. **Live auto-trading is never in scope without the owner's
   explicit go-ahead.**

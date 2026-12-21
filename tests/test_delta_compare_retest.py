@@ -166,8 +166,8 @@ def test_offset_years_without_a_mode_is_rejected():
         [sys.executable, cli, "--offset-years", "2"],
         capture_output=True, text=True, timeout=60)
     assert proc.returncode == 2
-    assert "--offset-years only applies with --regime-filter or " \
-        "--delta-compare" in proc.stderr
+    assert "--offset-years only applies with --regime-filter, " \
+        "--delta-compare or --dte-sweep" in proc.stderr
 
 
 # ------------------------------------------------- end to end (synthetic)
