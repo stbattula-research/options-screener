@@ -75,6 +75,11 @@ Usage:
     --offset-years N (with --dte-sweep) re-runs that same sweep on an
     earlier window: the N-year window ending N calendar years ago
     (v32 re-test of the v31 pattern on a different period).
+    --dte-windows 0,2,4 (with --dte-sweep only) runs the sweep on
+    several windows at once and aggregates per ticker (v33: v31 and
+    v32 disagreed, so the third window is counted, not eyeballed).
+    One fetch per ticker; windows sliced from one series. Space
+    offsets at least --years apart or the windows overlap.
 """
 
 import argparse
@@ -98,6 +103,7 @@ from options_screener.backtest import (DEFAULT_COST_SWEEP,
                                        build_delta_compare_multiwindow_payload,
                                        build_delta_compare_payload,
                                        build_delta_sweep_payload,
+                                       build_dte_sweep_multiwindow_payload,
                                        build_dte_sweep_payload,
                                        build_earnings_payload,
                                        build_regime_compare_payload,
@@ -112,6 +118,7 @@ from options_screener.backtest import (DEFAULT_COST_SWEEP,
                                        build_sweep_payload,
                                        build_width_payload,
                                        compare_delta_sweeps,
+                                       compare_dte_sweeps,
                                        compare_regime_filter,
                                        compare_regime_splits,
                                        compare_structures,
@@ -120,6 +127,7 @@ from options_screener.backtest import (DEFAULT_COST_SWEEP,
                                        rank_delta_sweep, rank_dte_sweep,
                                        rank_sweep,
                                        parse_delta_windows,
+                                       parse_dte_windows,
                                        parse_regime_windows,
                                        render_backtest_markdown,
                                        render_cost_sweep_markdown,
@@ -127,6 +135,7 @@ from options_screener.backtest import (DEFAULT_COST_SWEEP,
                                        render_delta_compare_multiwindow_markdown,
                                        render_delta_sweep_markdown,
                                        render_dte_sweep_markdown,
+                                       render_dte_sweep_multiwindow_markdown,
                                        render_earnings_markdown,
                                        render_regime_compare_markdown,
                                        render_regime_filter_markdown,
@@ -272,6 +281,38 @@ def backtest_dte_sweep_window(ticker, cfg, years, offset_years):
     window = {"start": w_start.isoformat(), "end": w_end.isoformat(),
               "years": years, "offset_years": offset_years}
     return ranked, window
+
+
+def backtest_dte_sweep_multiwindow(ticker, cfg, years, offsets):
+    """Run the v31 entry-DTE sweep in several windows at once (v33).
+
+    Fetches the ticker once over years + max(offsets) years and slices
+    each window out of the same series (slice_window), mirroring
+    backtest_delta_compare_multiwindow. Returns ({offset: {"ranked",
+    "window"}}, [errors]): a window that fails its floor check is
+    skipped for that ticker (error recorded) instead of killing the
+    other windows; a failed fetch raises DataError and kills the
+    ticker.
+    """
+    closes, dates = get_closes_with_dates(
+        ticker, period=f"{years + max(offsets)}y")
+    grid = cfg.get("dte_sweep") or DEFAULT_DTE_GRID
+    out, errors = {}, []
+    for off in offsets:
+        try:
+            window_closes, w_start, w_end = slice_window(
+                closes, dates, years, off, date.today())
+        except DataError as exc:
+            errors.append(str(exc))
+            continue
+        ranked = rank_dte_sweep(
+            sweep_dtes(window_closes, cfg, grid["dtes"]),
+            default_dte_key(cfg))
+        out[off] = {"ranked": ranked,
+                    "window": {"start": w_start.isoformat(),
+                               "end": w_end.isoformat(),
+                               "years": years, "offset_years": off}}
+    return out, errors
 
 
 def backtest_ticker(ticker, cfg, years, sweep=False, regimes=False,
@@ -496,6 +537,15 @@ def main() -> int:
                          "ticker). Space offsets at least --years apart "
                          "or the windows overlap. Cannot be combined "
                          "with --offset-years.")
+    ap.add_argument("--dte-windows", default=None, metavar="0,2,4",
+                    help="with --dte-sweep only: run the sweep on "
+                         "several windows at once — comma-separated "
+                         "offsets in years, at least two, e.g. 0,2,4 "
+                         "(v33: the recent window plus the windows "
+                         "ending 2 and 4 years ago, aggregated per "
+                         "ticker). Space offsets at least --years apart "
+                         "or the windows overlap. Cannot be combined "
+                         "with --offset-years.")
     ap.add_argument("--structure-compare", action="store_true",
                     help="run the v20 head-to-head: the v1 CSP and the v2 "
                          "bull-put spread over the SAME entry-attempt "
@@ -575,6 +625,22 @@ def main() -> int:
         except ValueError as exc:
             ap.error(str(exc))
     delta_multiwindow = args.delta_compare and delta_offsets is not None
+    if args.dte_windows is not None and not args.dte_sweep:
+        ap.error("--dte-windows only applies with --dte-sweep")
+    if args.dte_windows is not None and args.offset_years:
+        ap.error("--dte-windows and --offset-years cannot be combined; "
+                 "use --dte-windows for several windows at once")
+    if args.dte_windows is not None and (args.delta_windows is not None
+                                         or args.regime_windows is not None):
+        ap.error("--dte-windows cannot be combined with --delta-windows "
+                 "or --regime-windows; run one comparison at a time")
+    dte_offsets = None
+    if args.dte_windows is not None:
+        try:
+            dte_offsets = parse_dte_windows(args.dte_windows)
+        except ValueError as exc:
+            ap.error(str(exc))
+    dte_multiwindow = args.dte_sweep and dte_offsets is not None
 
     with open(args.config) as f:
         cfg = yaml.safe_load(f)
@@ -642,6 +708,29 @@ def main() -> int:
                           f"{row['best_key']}; default ranks "
                           f"#{row['default_rank']}/"
                           f"{row['deltas_ranked']}, P&L gap {gap}"
+                          + (" (thin)" if row["thin"] else ""))
+                continue
+            if dte_multiwindow:
+                res, werrs = backtest_dte_sweep_multiwindow(
+                    ticker, cfg, args.years, dte_offsets)
+                errors.extend(werrs)
+                results[ticker] = res
+                for off in dte_offsets:
+                    r = res.get(off)
+                    if r is None:
+                        print(f"[{ticker}] window -{off}y: no data",
+                              file=sys.stderr)
+                        continue
+                    row = compare_dte_sweeps(
+                        {ticker: r["ranked"]})["rows"][0]
+                    gap = (f"${row['pnl_gap']:+,.2f}"
+                           if row["pnl_gap"] is not None else "no gap")
+                    print(f"[{ticker}] window -{off}y "
+                          f"({r['window']['start']} to "
+                          f"{r['window']['end']}): best "
+                          f"{row['best_key']}; default ranks "
+                          f"#{row['default_rank']}/"
+                          f"{row['dtes_ranked']}, P&L gap {gap}"
                           + (" (thin)" if row["thin"] else ""))
                 continue
             if args.delta_compare and args.offset_years:
@@ -997,6 +1086,23 @@ def main() -> int:
         md_path, json_path = write_reports(payload, args.out_dir,
                                            "backtest-cost-sweep",
                                            render_cost_sweep_markdown)
+    elif dte_multiwindow:
+        grid = cfg.get("dte_sweep") or DEFAULT_DTE_GRID
+        windowed = {}
+        for off in dte_offsets:
+            per = {t: results[t][off]["ranked"] for t in results
+                   if off in results[t]}
+            compared = compare_dte_sweeps(per)
+            window = next((results[t][off]["window"] for t in results
+                           if off in results[t]), None)
+            windowed[off] = {"rows": compared["rows"],
+                             "summary": compared["summary"],
+                             "window": window}
+        payload = build_dte_sweep_multiwindow_payload(
+            windowed, cfg, grid["dtes"])
+        md_path, json_path = write_reports(
+            payload, args.out_dir, "backtest-dte-sweep-multiwindow",
+            render_dte_sweep_multiwindow_markdown)
     elif args.dte_sweep:
         grid = cfg.get("dte_sweep") or DEFAULT_DTE_GRID
         # every ticker shares the same window (same trading calendar),

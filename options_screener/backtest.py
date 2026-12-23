@@ -4732,3 +4732,497 @@ def render_dte_sweep_markdown(payload):
                  "paper-trade before risking capital._")
     lines.append("")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# v33: entry-DTE sweep across windows (multi-window aggregate).
+#
+# v31 read the entry-DTE pattern on the recent window (long end best
+# most often, the 35 default last on a third of tickers) and v32
+# re-tested it once, two years earlier (the pattern did NOT repeat
+# cleanly: default #1 on 5, last on 5). Two windows, two answers.
+# v33 is the v18/v28 move for the DTE sweep: run the same sweep on
+# several windows at once (e.g. 0,2,4 with --years 2 — three
+# non-overlapping 2-year periods) and count the pattern per ticker
+# instead of eyeballing separate reports. compare_dte_sweeps first
+# reduces one window's per-ticker sweeps to the cross-ticker pattern
+# (where the default ranks on P&L and on capital efficiency, which
+# DTE wins each ranking, whether the two rankings agree); the
+# multi-window aggregate then medians those per ticker across
+# READABLE windows only — thin cells print but never count, the same
+# rule every comparison since v15 uses.
+#
+# Honest limits, carried in the payload and the report: windows are
+# calendar spans sliced from one series, so offsets closer together
+# than --years overlap and are not independent periods. Each
+# window's IV proxy warms up from within-window closes only. The
+# flat-IV model still cannot see term structure in any window.
+# Several windows agreeing is still not a rule, and the live 30-45
+# band and 35 default are unchanged — any change is the owner's
+# call, not a cron decision.
+# ---------------------------------------------------------------------------
+
+def parse_dte_windows(value):
+    """Parse a "--dte-windows 0,2,4" value into a sorted offset list.
+
+    Same contract as parse_regime_windows / parse_delta_windows:
+    raises ValueError on an empty value, a non-integer, a negative
+    offset, a duplicate, or fewer than two offsets — one window is
+    what --offset-years does.
+    """
+    if value is None or not str(value).strip():
+        raise ValueError(
+            "dte windows must list at least two offsets, e.g. '0,2,4'")
+    try:
+        offsets = [int(part) for part in str(value).split(",")]
+    except ValueError:
+        raise ValueError(
+            f"dte windows must be comma-separated years, got {value!r}")
+    if any(off < 0 for off in offsets):
+        raise ValueError("dte window offsets must be >= 0")
+    if len(set(offsets)) != len(offsets):
+        raise ValueError("dte window offsets must be unique")
+    if len(offsets) < 2:
+        raise ValueError(
+            "at least two windows are needed; one window is --offset-years")
+    return sorted(offsets)
+
+
+def compare_dte_sweeps(sweeps):
+    """Compare per-ticker entry-DTE sweeps by where the default lands.
+
+    `sweeps`: {ticker: ranked rows from rank_dte_sweep} -> {"rows":
+    [...], "summary": {...}}. Rows rank by the P&L gap (best DTE
+    minus default), largest first. A row is "thin" when the default
+    or the best ran fewer than MIN_REGIME_TRADES trades — printed,
+    never counted toward the summary. Both rankings are carried:
+    `best_key` (total P&L) and `efficiency_best_key` (annualized
+    return on capital-days), plus `rankings_agree` — v31's two
+    rankings agreed on every ticker, v32's on only 11 of 15, so
+    agreement itself is part of the pattern being counted.
+    """
+    rows = []
+    for ticker, ranked in sweeps.items():
+        defaults = [r for r in ranked if r["is_default"]]
+        default = defaults[0] if defaults else None
+        best = ranked[0] if ranked else None
+        eff_best = (min(ranked, key=lambda r: r["efficiency_rank"])
+                    if ranked else None)
+        d_sum = default["summary"] if default else None
+        b_sum = best["summary"] if best else None
+        measurable = (default is not None and best is not None
+                      and d_sum["trades"] > 0 and b_sum["trades"] > 0)
+        if measurable:
+            pnl_gap = round(b_sum["total_pnl"] - d_sum["total_pnl"], 2)
+            d_eff = default["efficiency"]["annualized_return_on_capital"]
+            b_eff = eff_best["efficiency"]["annualized_return_on_capital"]
+            efficiency_gap = (round(b_eff - d_eff, 4)
+                              if b_eff is not None and d_eff is not None
+                              else None)
+            assigned_gap = best["assigned"] - default["assigned"]
+        else:
+            pnl_gap = efficiency_gap = assigned_gap = None
+        rows.append({
+            "ticker": ticker,
+            "default_rank": default["rank"] if default else None,
+            "default_efficiency_rank": (default["efficiency_rank"]
+                                        if default else None),
+            "dtes_ranked": len(ranked),
+            "default_key": default["key"] if default else None,
+            "default_trades": d_sum["trades"] if d_sum else 0,
+            "default_total_pnl": d_sum["total_pnl"] if d_sum else None,
+            "best_key": best["key"] if best else None,
+            "best_entry_dte": best["entry_dte"] if best else None,
+            "best_total_pnl": b_sum["total_pnl"] if b_sum else None,
+            "efficiency_best_key": (eff_best["key"] if eff_best
+                                    else None),
+            "rankings_agree": (best is not None and eff_best is not None
+                               and best["key"] == eff_best["key"]),
+            "pnl_gap": pnl_gap,
+            "efficiency_gap": efficiency_gap,
+            "assigned_gap": assigned_gap,
+            "thin": (not measurable
+                     or min(d_sum["trades"], b_sum["trades"])
+                     < MIN_REGIME_TRADES),
+        })
+    rows.sort(key=lambda r: (r["pnl_gap"] is None, -(r["pnl_gap"] or 0)))
+    readable = [r for r in rows if not r["thin"]]
+
+    def _tally(field):
+        tally = {}
+        for r in readable:
+            if r[field] is not None:
+                tally[r[field]] = tally.get(r[field], 0) + 1
+        most = (max(tally.items(), key=lambda kv: kv[1])[0]
+                if tally else None)
+        return tally, most
+
+    best_tally, most_common_best = _tally("best_key")
+    eff_tally, most_common_eff_best = _tally("efficiency_best_key")
+    summary = {
+        "tickers_compared": len(rows),
+        "readable_tickers": len(readable),
+        "default_first": sum(1 for r in readable
+                             if r["default_rank"] == 1),
+        "default_last": sum(
+            1 for r in readable
+            if r["default_rank"] is not None
+            and r["default_rank"] == r["dtes_ranked"]),
+        "default_top_two": sum(1 for r in readable
+                               if r["default_rank"] is not None
+                               and r["default_rank"] <= 2),
+        "median_default_rank": _median(
+            [r["default_rank"] for r in readable
+             if r["default_rank"] is not None]),
+        "median_default_efficiency_rank": _median(
+            [r["default_efficiency_rank"] for r in readable
+             if r["default_efficiency_rank"] is not None]),
+        "median_pnl_gap": _median([r["pnl_gap"] for r in readable
+                                   if r["pnl_gap"] is not None]),
+        "median_efficiency_gap": _median(
+            [r["efficiency_gap"] for r in readable
+             if r["efficiency_gap"] is not None]),
+        "rankings_agree": sum(1 for r in readable if r["rankings_agree"]),
+        "most_common_best": most_common_best,
+        "best_tally": best_tally,
+        "most_common_efficiency_best": most_common_eff_best,
+        "efficiency_best_tally": eff_tally,
+    }
+    return {"rows": rows, "summary": summary}
+
+
+def compare_dte_sweep_windows(windowed):
+    """Aggregate per-window DTE comparisons across windows.
+
+    `windowed`: {offset_years: {"rows": compare_dte_sweeps rows,
+    "summary": compare_dte_sweeps summary, "window": {...} or None}}.
+    Returns {"windows": [...], "rows": [...], "summary": {...}}.
+
+    A per-ticker row carries the default's P&L rank, efficiency
+    rank, both winning keys, gaps and ranking agreement for each
+    window (None when absent), plus medians across its READABLE
+    windows only — thin cells print but never count. The verdict is
+    "default first in every readable window", "default last in
+    every readable window", "mixed", or "thin everywhere". Rows
+    rank by median default rank, best (lowest) first, None last,
+    then median P&L gap ascending.
+    """
+    offsets = sorted(windowed)
+    by_ticker = {}
+    for off in offsets:
+        for row in windowed[off]["rows"]:
+            by_ticker.setdefault(row["ticker"], {})[off] = row
+    rows = []
+    for ticker, per_off in by_ticker.items():
+        cells = {}
+        for off in offsets:
+            row = per_off.get(off)
+            if row is None:
+                cells[off] = None
+            else:
+                cells[off] = {
+                    "default_rank": row["default_rank"],
+                    "default_efficiency_rank":
+                        row["default_efficiency_rank"],
+                    "dtes_ranked": row["dtes_ranked"],
+                    "best_key": row["best_key"],
+                    "efficiency_best_key": row["efficiency_best_key"],
+                    "rankings_agree": row["rankings_agree"],
+                    "pnl_gap": row["pnl_gap"],
+                    "efficiency_gap": row["efficiency_gap"],
+                    "assigned_gap": row["assigned_gap"],
+                    "thin": row["thin"],
+                }
+        readable = [cells[off] for off in offsets
+                    if cells[off] is not None and not cells[off]["thin"]]
+
+        def _tally(field):
+            tally = {}
+            for cell in readable:
+                if cell[field] is not None:
+                    tally[cell[field]] = tally.get(cell[field], 0) + 1
+            return tally
+
+        first = sum(1 for c in readable if c["default_rank"] == 1)
+        last = sum(1 for c in readable
+                   if c["default_rank"] is not None
+                   and c["default_rank"] == c["dtes_ranked"])
+        top_two = sum(1 for c in readable
+                      if c["default_rank"] is not None
+                      and c["default_rank"] <= 2)
+        if not readable:
+            verdict = "thin everywhere"
+        elif first == len(readable):
+            verdict = "default first in every readable window"
+        elif last == len(readable):
+            verdict = "default last in every readable window"
+        else:
+            verdict = "mixed"
+        rows.append({
+            "ticker": ticker,
+            "per_window": cells,
+            "readable_windows": len(readable),
+            "median_default_rank": _median(
+                [c["default_rank"] for c in readable
+                 if c["default_rank"] is not None]),
+            "median_default_efficiency_rank": _median(
+                [c["default_efficiency_rank"] for c in readable
+                 if c["default_efficiency_rank"] is not None]),
+            "median_pnl_gap": _median(
+                [c["pnl_gap"] for c in readable
+                 if c["pnl_gap"] is not None]),
+            "median_efficiency_gap": _median(
+                [c["efficiency_gap"] for c in readable
+                 if c["efficiency_gap"] is not None]),
+            "default_first_windows": first,
+            "default_last_windows": last,
+            "default_top_two_windows": top_two,
+            "rankings_agree_windows": sum(
+                1 for c in readable if c["rankings_agree"]),
+            "best_tally": _tally("best_key"),
+            "efficiency_best_tally": _tally("efficiency_best_key"),
+            "verdict": verdict,
+        })
+    rows.sort(key=lambda r: (r["median_default_rank"] is None,
+                             r["median_default_rank"] or 0,
+                             r["median_pnl_gap"] is None,
+                             r["median_pnl_gap"] or 0))
+    readable_rows = [r for r in rows if r["readable_windows"]]
+
+    def _overall(field):
+        tally = {}
+        for r in readable_rows:
+            for key, n in r[field].items():
+                tally[key] = tally.get(key, 0) + n
+        most = (max(tally.items(), key=lambda kv: kv[1])[0]
+                if tally else None)
+        return tally, most
+
+    best_tally, most_common_best = _overall("best_tally")
+    eff_tally, most_common_eff_best = _overall("efficiency_best_tally")
+    windows = [{"offset_years": off,
+                "window": windowed[off].get("window"),
+                "summary": windowed[off]["summary"]}
+               for off in offsets]
+    summary = {
+        "tickers_compared": len(rows),
+        "readable_tickers": len(readable_rows),
+        "windows_compared": len(offsets),
+        "readable_cells": sum(r["readable_windows"] for r in rows),
+        "default_first_everywhere": sum(
+            1 for r in readable_rows
+            if r["verdict"] == "default first in every readable window"),
+        "default_last_everywhere": sum(
+            1 for r in readable_rows
+            if r["verdict"] == "default last in every readable window"),
+        "mixed": sum(1 for r in readable_rows if r["verdict"] == "mixed"),
+        "median_of_median_default_ranks": _median(
+            [r["median_default_rank"] for r in readable_rows
+             if r["median_default_rank"] is not None]),
+        "median_of_median_pnl_gaps": _median(
+            [r["median_pnl_gap"] for r in readable_rows
+             if r["median_pnl_gap"] is not None]),
+        "median_of_median_efficiency_gaps": _median(
+            [r["median_efficiency_gap"] for r in readable_rows
+             if r["median_efficiency_gap"] is not None]),
+        "rankings_agree_cells": sum(r["rankings_agree_windows"]
+                                    for r in readable_rows),
+        "most_common_best": most_common_best,
+        "best_tally": best_tally,
+        "most_common_efficiency_best": most_common_eff_best,
+        "efficiency_best_tally": eff_tally,
+    }
+    return {"windows": windows, "rows": rows, "summary": summary}
+
+
+def build_dte_sweep_multiwindow_payload(windowed, cfg, dtes):
+    """windowed: {offset: {"rows", "summary", "window"}} -> payload."""
+    compared = compare_dte_sweep_windows(windowed)
+    # per_window keys are ints; JSON object keys must be strings, and
+    # the renderer reads them back as strings too — normalize once.
+    for row in compared["rows"]:
+        row["per_window"] = {str(off): cell
+                             for off, cell in row["per_window"].items()}
+    return {
+        "mode": "Entry-DTE sweep across windows",
+        "dtes": [int(d) for d in dtes],
+        "strategy": "cash-secured puts, "
+                    f"{cfg['strategy']['target_delta']:.2f} delta",
+        "assumptions": ASSUMPTIONS + [
+            "Each window runs the v31 sweep unchanged (same grid, "
+            "same rule); only within-ticker ranks and gaps are "
+            "compared — across tickers and across windows. Absolute "
+            "P&L is never pooled.",
+            "Windows are calendar spans sliced from one fetched "
+            "series per ticker. Offsets closer together than "
+            "--years overlap and are not independent periods — "
+            "space them at least --years apart (0,2,4 with "
+            "--years 2). Each window's IV proxy warms up from "
+            "within-window closes only.",
+            "Per-ticker medians and counts use READABLE windows "
+            f"only (default and best each ran at least "
+            f"{MIN_REGIME_TRADES} trades); thin cells print but "
+            "never count, the same rule the single-window summary "
+            "uses.",
+            "Both rankings are counted: total P&L and annualized "
+            "return on cash-secured capital-days. Where they "
+            "disagree, the P&L winner bought its P&L with "
+            "capital-time (or the efficiency winner recycled "
+            "capital faster and pays the spread more often, which "
+            "this gross model does not charge — v29 prices that).",
+            "The model prices every expiry at the SAME flat IV "
+            "proxy, so it cannot see a real IV term structure "
+            "(v24 measures that live) in any window; if front "
+            "expiries are systematically richer, every window "
+            "understates the short end the same way.",
+            "Several windows agreeing is still not a rule — it is "
+            "several forward tests of one convention. v31 and v32 "
+            "disagreed; this mode counts the pattern instead of "
+            "eyeballing two reports. It never changes the live "
+            "30-45 band or the 35 default; any change is the "
+            "owner's call, not a cron decision.",
+        ],
+        "windows": compared["windows"],
+        "rows": compared["rows"],
+        "summary": compared["summary"],
+    }
+
+
+def render_dte_sweep_multiwindow_markdown(payload):
+    """Human-readable entry-DTE sweep across windows."""
+    offsets = [w["offset_years"] for w in payload["windows"]]
+    lines = ["# Options Screener — Entry-DTE Sweep Across Windows "
+             "(research only)",
+             "",
+             "> **Model-based simulation.** Premiums are priced with "
+             "Black-Scholes against an IV proxy (trailing realized "
+             "vol x 1.15) — this is NOT historical option-chain "
+             "data. v31 read the entry-DTE pattern on the recent "
+             "window and v32 re-tested it once, two years earlier, "
+             "and the two disagreed; this report runs the same "
+             "sweep on several windows at once and counts the "
+             "pattern per ticker instead of eyeballing separate "
+             "reports.",
+             "",
+             f"**Strategy:** {payload['strategy']}",
+             "**Entry DTEs swept:** "
+             + ", ".join(str(d) for d in payload["dtes"]) + ".",
+             ""]
+    for w in payload["windows"]:
+        label = ("recent" if w["offset_years"] == 0
+                 else f"{w['offset_years']}y ago")
+        span = (f"{w['window']['start']} to {w['window']['end']}"
+                if w.get("window") else "recent period")
+        s = w["summary"]
+        lines.append(
+            f"- **Window {label}** ({span}): default ranks #1 on "
+            f"{s['default_first']} of {s['readable_tickers']} "
+            f"readable tickers, last on {s['default_last']}, "
+            f"median rank "
+            + (f"#{s['median_default_rank']:.1f}"
+               if s["median_default_rank"] is not None else "—")
+            + f", most common best `{s['most_common_best']}`, "
+              f"P&L/efficiency rankings agree on "
+              f"{s['rankings_agree']} of {s['readable_tickers']}.")
+    lines.append("")
+    s = payload["summary"]
+    lines.append("## Across-window summary")
+    lines.append("")
+    lines.append(f"- {s['tickers_compared']} tickers compared across "
+                 f"{s['windows_compared']} windows "
+                 f"({s['readable_cells']} readable ticker-windows).")
+    if s["readable_tickers"]:
+        lines.append(
+            f"- Default first in every readable window: "
+            f"{s['default_first_everywhere']} tickers; last in "
+            f"every readable window: "
+            f"{s['default_last_everywhere']}; mixed: {s['mixed']}.")
+        lines.append(
+            f"- Median of per-ticker median default ranks: "
+            f"#{s['median_of_median_default_ranks']:.1f}; median "
+            f"of median P&L gaps: "
+            f"${s['median_of_median_pnl_gaps']:+,.2f} per contract"
+            + (f"; median of median efficiency gaps: "
+               f"{s['median_of_median_efficiency_gaps']:+.2%} "
+               "annualized on capital-days."
+               if s["median_of_median_efficiency_gaps"] is not None
+               else "."))
+        if s["most_common_best"] is not None:
+            tally = s["best_tally"][s["most_common_best"]]
+            lines.append(
+                f"- Most common best DTE across readable "
+                f"ticker-windows: `{s['most_common_best']}` on "
+                f"{tally} of {s['readable_cells']} — it wins most "
+                "often, not everywhere.")
+        lines.append(
+            f"- P&L and efficiency rankings named the same winner "
+            f"in {s['rankings_agree_cells']} of "
+            f"{s['readable_cells']} readable ticker-windows.")
+    else:
+        lines.append("- No ticker had a readable window; nothing "
+                     "to read here.")
+    lines.append("")
+    lines.append("## Per ticker")
+    lines.append("")
+    header = "| Ticker |" + "".join(
+        f" Rank {'recent' if off == 0 else f'-{off}y'} |"
+        for off in offsets)
+    header += " Median rank | Median P&L gap | Best tally | Verdict |"
+    lines.append(header)
+    lines.append("|--------|" + "----------|" * len(offsets)
+                 + "-------------|---------------|------------|---------|")
+    for row in payload["rows"]:
+        cells = []
+        for off in offsets:
+            cell = row["per_window"].get(str(off))
+            if cell is None or cell["default_rank"] is None:
+                cells.append(" — ")
+            else:
+                mark = " ⚠" if cell["thin"] else ""
+                cells.append(f" #{cell['default_rank']}/"
+                             f"{cell['dtes_ranked']}{mark} ")
+        median_rank = (f"#{row['median_default_rank']:.1f}"
+                       if row["median_default_rank"] is not None
+                       else "—")
+        median_gap = (f"${row['median_pnl_gap']:+,.2f}"
+                      if row["median_pnl_gap"] is not None else "—")
+        tally = ", ".join(f"{k}×{n}" for k, n in
+                          sorted(row["best_tally"].items())) or "—"
+        lines.append(f"| {row['ticker']} |" + "|".join(cells)
+                     + f"| {median_rank} | {median_gap} | {tally} | "
+                       f"{row['verdict']} |")
+    lines.append("")
+    lines.append("⚠ = thin cell (default or best ran fewer than "
+                 f"{MIN_REGIME_TRADES} trades); printed, never "
+                 "counted in medians, tallies or verdicts.")
+    lines.append("")
+    lines.append("## How to read this")
+    lines.append("")
+    lines.append("- Default near the top in most windows on most "
+                 "tickers → the fixed entry DTE is robust across "
+                 "periods, not overfit to one. Default last in "
+                 "every readable window on many tickers → the "
+                 "convention itself is the problem, in every period "
+                 "tested. Mixed verdicts dominating → where entries "
+                 "land inside the band is period-dependent, and no "
+                 "window count turns that into a rule.")
+    lines.append("- The best-DTE tally says which end of the band "
+                 "won most often; read it with the efficiency "
+                 "agreement count — a long-end winner that also "
+                 "wins on capital efficiency is not just occupying "
+                 "capital longer.")
+    lines.append("- The flat-IV model cannot see term structure "
+                 "in any window, so a short-end reading here is "
+                 "the model's floor, not the market's, in every "
+                 "period alike.")
+    lines.append("")
+    lines.append("## Assumptions & limitations")
+    lines.append("")
+    for a in payload["assumptions"]:
+        lines.append(f"- {a}")
+    lines.append("")
+    lines.append("_Educational research tool, not financial advice. "
+                 "Options involve substantial risk of loss; "
+                 "paper-trade before risking capital._")
+    lines.append("")
+    return "\n".join(lines)

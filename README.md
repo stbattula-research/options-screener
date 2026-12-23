@@ -1009,6 +1009,23 @@ to run is the owner's call.
   two different answers: the entry DTE inside the band looks
   period-dependent, not robust — descriptive only, live band and 35
   default unchanged, any change is the owner's call.)
+- v33: ✅ entry-DTE sweep across windows (shipped 2026-12-23:
+  `python backtest.py --dte-sweep --all --years 2 --dte-windows 0,2,4`
+  runs the v31 sweep on three non-overlapping 2-year windows at once
+  (one fetch per ticker, windows sliced from one series — the v18/v28
+  move for the DTE sweep) and counts the pattern per ticker: default
+  rank on P&L and on capital efficiency per window, medians across
+  readable windows only (thin cells print, never count), best-DTE
+  tallies, P&L-vs-efficiency agreement. Three-window smoke (15
+  tickers, 45 readable ticker-windows): every ticker's verdict is
+  "mixed" — the 35 default is first in every window on 0 tickers and
+  last in every window on 0; median of median default ranks #3.0,
+  median P&L gap $+499.42/contract, 45 the most common best (16 of
+  45), rankings agreeing in 41 of 45 cells. Three windows settle what
+  two suggested: where entries land inside the band is
+  period-dependent, not a robust edge either way. Descriptive only;
+  live 30–45 band and 35 default unchanged, any change is the
+  owner's call.)
 - Later, only with explicit approval at each stage: paper-trading broker
   integration. **Live auto-trading is never in scope without the owner's
   explicit go-ahead.**

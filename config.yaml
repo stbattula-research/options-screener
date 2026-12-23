@@ -265,5 +265,8 @@ cost_sweep:
 # intentionally coarse — a robustness check, not an optimizer.
 # Run: python backtest.py --dte-sweep --all
 # Re-test on an earlier window (v32): add --years 2 --offset-years 2
+# Across windows (v33): add --years 2 --dte-windows 0,2,4 — v31/v32
+# disagreed, so the pattern is counted per ticker across three
+# non-overlapping 2-year windows instead of eyeballed from two reports.
 dte_sweep:
   dtes: [30, 35, 40, 45]
